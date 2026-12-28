@@ -1,0 +1,8 @@
+qqmusic-rs (0.1.0) unstable; urgency=medium
+
+  * Initial desktop client release.
+  * Add search, playlists, lyrics, audio playback and volume controls.
+  * Add WeChat QR login with persistent session storage.
+  * Add custom titlebar, icon assets and Debian packaging.
+
+ -- qyuzh <qyuzh@localhost>  Mon, 28 Dec 2026 22:00:00 +0800

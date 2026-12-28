@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="120" y1="80" x2="880" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#172c40"/>
+      <stop offset="0.55" stop-color="#0d1926"/>
+      <stop offset="1" stop-color="#070d14"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="340" y1="620" x2="760" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#57e3b3"/>
+      <stop offset="1" stop-color="#1ca77c"/>
+    </linearGradient>
+    <linearGradient id="note" x1="380" y1="250" x2="620" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dce8f3"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(512 512) rotate(90) scale(390)">
+      <stop offset="0" stop-color="#31c48d" stop-opacity="0.26"/>
+      <stop offset="0.62" stop-color="#31c48d" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#31c48d" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="250" y="200" width="590" height="690" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="26" stdDeviation="28" flood-color="#000000" flood-opacity="0.34"/>
+    </filter>
+  </defs>
+
+  <rect x="56" y="56" width="912" height="912" rx="224" fill="url(#bg)"/>
+  <rect x="76" y="76" width="872" height="872" rx="204" fill="none" stroke="#35576d" stroke-opacity="0.65" stroke-width="12"/>
+  <rect x="100" y="100" width="824" height="824" rx="184" fill="none" stroke="#ffffff" stroke-opacity="0.055" stroke-width="6"/>
+  <circle cx="512" cy="512" r="390" fill="url(#glow)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="506" y="250" width="84" height="458" rx="42" fill="url(#note)"/>
+    <path d="M590 272 C704 272 812 332 858 420 L806 486 C760 420 686 382 590 382 Z" fill="url(#note)"/>
+    <ellipse cx="396" cy="696" rx="164" ry="122" transform="rotate(-18 396 696)" fill="url(#note)"/>
+    <path d="M356 632 L488 704 L356 776 Z" fill="url(#accent)"/>
+  </g>
+</svg>

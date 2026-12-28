@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=QQ Music RS
+Name[zh_CN]=QQ Music RS
+Comment=QQ Music desktop client built with Rust and GPUI
+Comment[zh_CN]=使用 Rust 与 GPUI 实现的 QQ 音乐桌面客户端
+Exec=qqmusic-rs
+Icon=qqmusic-rs
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;audio;player;qqmusic;微信;音乐;
+StartupNotify=true
+StartupWMClass=qqmusic-rs

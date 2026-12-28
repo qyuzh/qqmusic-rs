@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>qqmusic-rs</id>
+  <name>QQ Music RS</name>
+  <summary>A QQ Music desktop client built with Rust and GPUI</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      QQ Music RS is a desktop music client prototype with search, playlists,
+      lyrics, audio playback, volume control, and WeChat QR login.
+    </p>
+  </description>
+  <launchable type="desktop-id">qqmusic-rs.desktop</launchable>
+  <provides>
+    <binary>qqmusic-rs</binary>
+  </provides>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+  </categories>
+</component>
