@@ -56,28 +56,24 @@ impl Tray for QqMusicTray {
         vec![
             StandardItem {
                 label: "显示主窗口".into(),
-                icon_name: "window-new".into(),
                 activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::ShowWindow)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
                 label: "播放 / 暂停".into(),
-                icon_name: "media-playback-start".into(),
                 activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::TogglePlayback)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
                 label: "上一首".into(),
-                icon_name: "media-skip-backward".into(),
                 activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::PreviousTrack)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
                 label: "下一首".into(),
-                icon_name: "media-skip-forward".into(),
                 activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::NextTrack)),
                 ..Default::default()
             }
@@ -85,7 +81,6 @@ impl Tray for QqMusicTray {
             MenuItem::Separator,
             StandardItem {
                 label: "退出 QQ Music RS".into(),
-                icon_name: "application-exit".into(),
                 activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::Quit)),
                 ..Default::default()
             }
