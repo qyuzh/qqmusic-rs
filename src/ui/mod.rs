@@ -6,16 +6,14 @@ use std::time::Duration;
 
 use crate::gpui::prelude::*;
 use crate::gpui::{Context, Entity, IntoElement, Render, Subscription, Task, Window, div, px};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::slider::SliderState;
-use tokio::runtime::Runtime;
 
+use crate::app_services::AppServices;
 use crate::audio::{AudioCommand, AudioEvent, spawn_audio_service};
 use crate::lyrics::{LyricLine, parse_lrc};
-use crate::qqmusic::{
-    MusicClient, PlaylistSummary, QqMusicError, QrPoll, Quality, SearchResult, Track,
-};
-use crate::session::{AccountProfile, SessionStore};
+use crate::qqmusic::{PlaylistSummary, QqMusicError, QrPoll, Quality, SearchResult, Track};
+use crate::session::AccountProfile;
 
 mod components;
 mod controller;
@@ -33,13 +31,12 @@ pub(crate) use theme::configure_theme;
 use theme::*;
 
 pub(crate) struct QqMusicApp {
-    client: MusicClient,
-    session_store: SessionStore,
-    runtime: Arc<Runtime>,
+    services: Arc<AppServices>,
     events_tx: async_channel::Sender<AppEvent>,
     audio: crate::audio::AudioHandle,
-    search_input: Entity<InputState>,
-    volume_slider: Entity<SliderState>,
+    search_input: Option<Entity<InputState>>,
+    volume_slider: Option<Entity<SliderState>>,
+    search_query: String,
     _subscriptions: Vec<Subscription>,
     _event_task: Task<()>,
     _audio_forward_task: Task<()>,

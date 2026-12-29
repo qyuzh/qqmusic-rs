@@ -1,35 +1,17 @@
 use super::*;
 use crate::gpui::{Context, Window};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
-use crate::qqmusic::MusicClient;
-use crate::session::SessionStore;
+use crate::session::Session;
 
 impl QqMusicApp {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("qqmusic-worker")
-                .build()
-                .expect("create Tokio runtime"),
-        );
-        let session_store = SessionStore::default_location().unwrap_or_else(|_| {
-            SessionStore::new(std::env::temp_dir().join("qqmusic-rs-session.json"))
-        });
-        let stored_session = session_store.load().ok().flatten();
-        let client = MusicClient::new(stored_session.clone())
-            .unwrap_or_else(|error| panic!("create QQ Music HTTP client: {error}"));
-        let account = stored_session.as_ref().map(|session| AccountProfile {
-            musicid: session.musicid.clone(),
-            nickname: if session.nickname.is_empty() {
-                "QQ 音乐用户".into()
-            } else {
-                session.nickname.clone()
-            },
-            avatar_url: session.avatar_url.clone(),
-        });
+    pub(crate) fn new(services: Arc<AppServices>, cx: &mut Context<Self>) -> Self {
+        let account = services
+            .client
+            .session()
+            .as_ref()
+            .map(account_profile_from_session);
 
         let (events_tx, events_rx) = async_channel::unbounded::<AppEvent>();
         let (audio_tx, audio_rx) = async_channel::unbounded::<AudioEvent>();
@@ -44,6 +26,20 @@ impl QqMusicApp {
             }
         });
 
+        let session_events = services.session_events.clone();
+        let session_forward_tx = events_tx.clone();
+        services.runtime.spawn(async move {
+            while let Ok(event) = session_events.recv().await {
+                if session_forward_tx
+                    .send(AppEvent::from(event))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let event_task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events_rx.recv().await {
                 let result = this.update(cx, |app, cx| app.handle_event(event, cx));
@@ -53,89 +49,25 @@ impl QqMusicApp {
             }
         });
 
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("搜索歌曲、歌手或专辑")
-                .default_value("周杰伦")
-        });
-        let search_subscription = cx.subscribe(
-            &search_input,
-            |this: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.start_search(cx);
-                }
-            },
-        );
-        let volume_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(100.0)
-                .step(1.0)
-                .default_value(80.0)
-        });
-        let volume_subscription = cx.subscribe(
-            &volume_slider,
-            |this: &mut Self, _, event: &SliderEvent, cx| {
-                if let SliderEvent::Change(SliderValue::Single(value)) = event {
-                    this.set_volume(*value / 100.0, None, cx);
-                }
-            },
-        );
-
-        if let Some(session) = stored_session {
-            let client = client.clone();
-            let tx = events_tx.clone();
-            let store = session_store.clone();
-            runtime.spawn(async move {
-                let mut active_session = Some(session);
-                if let Some(session) = active_session.as_ref()
-                    && session.can_refresh()
-                    && session.is_expiring_within(3600)
-                    && let Ok(Some(refreshed)) = client.refresh_session(session).await
-                {
-                    let _ = store.save(&refreshed);
-                    client.set_session(Some(refreshed.clone()));
-                    active_session = Some(refreshed);
-                }
-                let _ = active_session;
-                let (profile, playlists) =
-                    tokio::join!(client.fetch_user_profile(), client.user_playlists());
-                let _ = tx
-                    .send(AppEvent::AccountLoaded {
-                        profile: profile.map_err(UiError::from),
-                        playlists: playlists.map_err(UiError::from),
-                    })
-                    .await;
-            });
-        }
-
-        {
-            let client = client.clone();
-            let store = session_store.clone();
-            let tx = events_tx.clone();
-            runtime.spawn(run_session_keeper(client, store, tx));
-        }
-
         // Populate the first screen with a small public search so the app is
         // useful immediately after launch. This does not require credentials.
         {
-            let client = client.clone();
+            let client = services.client.clone();
             let tx = events_tx.clone();
-            runtime.spawn(async move {
+            services.runtime.spawn(async move {
                 let result = client.search("周杰伦", 1, 24).await.map_err(UiError::from);
                 let _ = tx.send(AppEvent::SearchFinished(result)).await;
             });
         }
 
         Self {
-            client,
-            session_store,
-            runtime,
+            services,
             events_tx,
             audio,
-            search_input,
-            volume_slider,
-            _subscriptions: vec![search_subscription, volume_subscription],
+            search_input: None,
+            volume_slider: None,
+            search_query: "周杰伦".into(),
+            _subscriptions: Vec::new(),
             _event_task: event_task,
             _audio_forward_task: audio_forward_task,
             page: Page::Search,
@@ -174,6 +106,41 @@ impl QqMusicApp {
             login_generation: Arc::new(AtomicU64::new(0)),
         }
     }
+    pub(crate) fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索歌曲、歌手或专辑")
+                .default_value(self.search_query.clone())
+        });
+        let search_subscription = cx.subscribe(
+            &search_input,
+            |this: &mut Self, input, event: &InputEvent, cx| {
+                this.search_query = input.read(cx).value().to_string();
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.start_search(cx);
+                }
+            },
+        );
+        let volume_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(self.volume.clamp(0.0, 1.0) * 100.0)
+        });
+        let volume_subscription = cx.subscribe(
+            &volume_slider,
+            |this: &mut Self, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    this.set_volume(*value / 100.0, None, cx);
+                }
+            },
+        );
+        self.search_input = Some(search_input);
+        self.volume_slider = Some(volume_slider);
+        self._subscriptions = vec![search_subscription, volume_subscription];
+    }
+
     pub(super) fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
         match event {
             AppEvent::SearchFinished(result) => {
@@ -223,6 +190,7 @@ impl QqMusicApp {
                         self.error_message = Some(error.message);
                         if needs_login {
                             if self
+                                .services
                                 .client
                                 .session()
                                 .is_some_and(|session| session.can_refresh())
@@ -278,17 +246,9 @@ impl QqMusicApp {
                 if generation != self.login_generation.load(Ordering::SeqCst) {
                     return;
                 }
-                let _ = self.session_store.save(&session);
-                self.client.set_session(Some(session.clone()));
-                self.account = Some(AccountProfile {
-                    musicid: session.musicid.clone(),
-                    nickname: if session.nickname.is_empty() {
-                        "QQ 音乐用户".into()
-                    } else {
-                        session.nickname.clone()
-                    },
-                    avatar_url: session.avatar_url.clone(),
-                });
+                let _ = self.services.session_store.save(&session);
+                self.services.client.set_session(Some(session.clone()));
+                self.account = Some(account_profile_from_session(&session));
                 self.login_visible = false;
                 self.login_state = LoginState::Idle;
                 self.qr_path = None;
@@ -298,16 +258,18 @@ impl QqMusicApp {
             AppEvent::AccountLoaded { profile, playlists } => {
                 match profile {
                     Ok(profile) => {
-                        if let Some(session) = self.client.session() {
-                            let mut updated = session;
+                        if let Some(updated) = self.services.client.update_session(|session| {
+                            if !profile.musicid.is_empty() && session.musicid != profile.musicid {
+                                return;
+                            }
                             if !profile.nickname.is_empty() {
-                                updated.nickname = profile.nickname.clone();
+                                session.nickname = profile.nickname.clone();
                             }
                             if !profile.avatar_url.is_empty() {
-                                updated.avatar_url = profile.avatar_url.clone();
+                                session.avatar_url = profile.avatar_url.clone();
                             }
-                            self.client.set_session(Some(updated.clone()));
-                            let _ = self.session_store.save(&updated);
+                        }) {
+                            let _ = self.services.session_store.save(&updated);
                         }
                         self.account = Some(profile);
                     }
@@ -361,15 +323,16 @@ impl QqMusicApp {
                     self.cover_paths.insert(url, path);
                 }
             }
-            AppEvent::SessionRefreshed { session } => {
-                if let Some(current) = self.client.session()
-                    && current.musicid != session.musicid
-                {
-                    return;
+            AppEvent::SessionReady => {
+                if self.services.client.is_logged_in() {
+                    self.load_account_data();
                 }
-                self.client.set_session(Some(session.clone()));
-                let _ = self.session_store.save(&session);
+            }
+            AppEvent::SessionRefreshed { session } => {
                 if let Some(account) = self.account.as_mut() {
+                    if account.musicid != session.musicid {
+                        return;
+                    }
                     if !session.nickname.is_empty() {
                         account.nickname = session.nickname.clone();
                     }
@@ -435,7 +398,7 @@ impl QqMusicApp {
         if self.searching {
             return;
         }
-        let query = self.search_input.read(cx).value().trim().to_string();
+        let query = self.search_query.trim().to_string();
         if query.is_empty() {
             self.error_message = Some("请输入要搜索的歌曲、歌手或专辑。".into());
             cx.notify();
@@ -445,9 +408,9 @@ impl QqMusicApp {
         self.searching = true;
         self.has_searched = true;
         self.error_message = None;
-        let client = self.client.clone();
+        let client = self.services.client.clone();
         let tx = self.events_tx.clone();
-        self.runtime.spawn(async move {
+        self.services.runtime.spawn(async move {
             let result = client.search(&query, 1, 30).await.map_err(UiError::from);
             let _ = tx.send(AppEvent::SearchFinished(result)).await;
         });
@@ -459,9 +422,12 @@ impl QqMusicApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.search_input.update(cx, |input, cx| {
-            input.set_value(query, window, cx);
-        });
+        self.search_query = query.to_string();
+        if let Some(search_input) = self.search_input.as_ref() {
+            search_input.update(cx, |input, cx| {
+                input.set_value(query, window, cx);
+            });
+        }
         self.searching = false;
         self.start_search(cx);
     }
@@ -535,14 +501,14 @@ impl QqMusicApp {
         self.queue_index = index;
         self.resolve_and_play(track, cx);
     }
-    pub(super) fn play_next(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn play_next(&mut self, cx: &mut Context<Self>) {
         if self.queue.is_empty() {
             return;
         }
         let next = (self.queue_index + 1) % self.queue.len();
         self.play_queue_index(next, cx);
     }
-    pub(super) fn play_previous(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn play_previous(&mut self, cx: &mut Context<Self>) {
         if self.queue.is_empty() {
             return;
         }
@@ -559,9 +525,9 @@ impl QqMusicApp {
         }
         self.loading_mid = Some(track.mid.clone());
         self.error_message = None;
-        let client = self.client.clone();
+        let client = self.services.client.clone();
         let tx = self.events_tx.clone();
-        self.runtime.spawn(async move {
+        self.services.runtime.spawn(async move {
             let result = async {
                 let preferred_quality = if client.is_logged_in() {
                     Quality::High
@@ -584,7 +550,7 @@ impl QqMusicApp {
         });
         cx.notify();
     }
-    pub(super) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
         if self.current_track.is_none() || self.loading_mid.is_some() {
             return;
         }
@@ -602,8 +568,8 @@ impl QqMusicApp {
             self.volume_before_mute = self.volume;
         }
         self.audio.send(AudioCommand::SetVolume(self.volume));
-        if let Some(window) = window {
-            self.volume_slider.update(cx, |slider, cx| {
+        if let (Some(window), Some(volume_slider)) = (window, self.volume_slider.as_ref()) {
+            volume_slider.update(cx, |slider, cx| {
                 slider.set_value(self.volume * 100.0, window, cx);
             });
         }
@@ -627,66 +593,31 @@ impl QqMusicApp {
         let next = (self.volume + delta).clamp(0.0, 1.0);
         self.set_volume(next, Some(window), cx);
     }
+    pub(crate) fn prepare_for_quit(&self) {
+        self.audio.send(AudioCommand::Stop);
+        self.services.session_supervisor.stop();
+    }
+
     pub(super) fn load_lyrics(&mut self, mid: &str) {
         self.lyrics_mid = Some(mid.to_string());
         self.lyrics.clear();
         self.lyrics_error = None;
-        let client = self.client.clone();
+        let client = self.services.client.clone();
         let tx = self.events_tx.clone();
         let mid = mid.to_string();
-        self.runtime.spawn(async move {
+        self.services.runtime.spawn(async move {
             let result = client.lyrics(&mid).await.map_err(UiError::from);
             let _ = tx.send(AppEvent::LyricsLoaded { mid, result }).await;
         });
     }
     pub(super) fn trigger_session_refresh(&self) {
-        let Some(session) = self.client.session() else {
-            return;
-        };
-        if !session.can_refresh() {
-            return;
-        }
-        let client = self.client.clone();
-        let store = self.session_store.clone();
-        let tx = self.events_tx.clone();
-        self.runtime.spawn(async move {
-            match client.refresh_session(&session).await {
-                Ok(Some(next)) => {
-                    let still_same = client.session().is_some_and(|current| {
-                        current.musicid == session.musicid && current.musickey == session.musickey
-                    });
-                    if !still_same {
-                        return;
-                    }
-                    client.set_session(Some(next.clone()));
-                    let _ = store.save(&next);
-                    let _ = tx.send(AppEvent::SessionRefreshed { session: next }).await;
-                }
-                Ok(None) => {
-                    let _ = tx
-                        .send(AppEvent::SessionRefreshFailed {
-                            error: UiError {
-                                message: "当前会话没有可用的刷新凭证，请重新扫码登录。".into(),
-                                needs_login: true,
-                            },
-                        })
-                        .await;
-                }
-                Err(error) => {
-                    let _ = tx
-                        .send(AppEvent::SessionRefreshFailed {
-                            error: UiError::from(error),
-                        })
-                        .await;
-                }
-            }
-        });
+        self.services.session_supervisor.refresh_now();
     }
 
     pub(super) fn load_account_data(&self) {
-        let client = self.client.clone();
+        let client = self.services.client.clone();
         let tx = self.events_tx.clone();
-        self.runtime.spawn(async move {
+        self.services.runtime.spawn(async move {
             let (profile, playlists) =
                 tokio::join!(client.fetch_user_profile(), client.user_playlists());
             let _ = tx
@@ -705,9 +636,9 @@ impl QqMusicApp {
         self.qr_path = None;
         self.error_message = None;
 
-        let client = self.client.clone();
+        let client = self.services.client.clone();
         let tx = self.events_tx.clone();
-        self.runtime.spawn(async move {
+        self.services.runtime.spawn(async move {
             let qr = match client.create_wechat_qr().await {
                 Ok(qr) => qr,
                 Err(error) => {
@@ -846,8 +777,8 @@ impl QqMusicApp {
     }
     pub(super) fn logout(&mut self, cx: &mut Context<Self>) {
         self.login_generation.fetch_add(1, Ordering::SeqCst);
-        self.client.set_session(None);
-        let _ = self.session_store.clear();
+        self.services.client.set_session(None);
+        let _ = self.services.session_store.clear();
         self.account = None;
         self.playlists.clear();
         self.selected_playlist_name = None;
@@ -866,9 +797,9 @@ impl QqMusicApp {
         self.playlist_tracks.clear();
         self.loading_playlist = true;
         self.error_message = None;
-        let client = self.client.clone();
+        let client = self.services.client.clone();
         let tx = self.events_tx.clone();
-        self.runtime.spawn(async move {
+        self.services.runtime.spawn(async move {
             let result = client.playlist_tracks(&id).await.map_err(UiError::from);
             let _ = tx.send(AppEvent::PlaylistLoaded { name, result }).await;
         });
@@ -883,9 +814,9 @@ impl QqMusicApp {
         if urls.is_empty() {
             return;
         }
-        let client = self.client.clone();
+        let client = self.services.client.clone();
         let tx = self.events_tx.clone();
-        self.runtime.spawn(async move {
+        self.services.runtime.spawn(async move {
             for url in urls {
                 if let Ok(path) = client.cache_image(&url).await {
                     let _ = tx
@@ -900,60 +831,14 @@ impl QqMusicApp {
     }
 }
 
-async fn run_session_keeper(
-    client: MusicClient,
-    store: SessionStore,
-    events_tx: async_channel::Sender<AppEvent>,
-) {
-    let mut interval = tokio::time::interval(Duration::from_secs(300));
-    let mut retry_after = tokio::time::Instant::now();
-    let mut last_checked = tokio::time::Instant::now();
-
-    loop {
-        interval.tick().await;
-        let now = tokio::time::Instant::now();
-        if now < retry_after {
-            continue;
-        }
-        let Some(session) = client.session() else {
-            last_checked = now;
-            continue;
-        };
-        if !session.can_refresh() {
-            continue;
-        }
-        let due = match session.expires_at_ms {
-            Some(_) => session.is_expiring_within(3600),
-            None => last_checked.elapsed() >= Duration::from_secs(6 * 60 * 60),
-        };
-        if !due {
-            continue;
-        }
-
-        last_checked = now;
-        match client.refresh_session(&session).await {
-            Ok(Some(next)) => {
-                let still_same = client.session().is_some_and(|current| {
-                    current.musicid == session.musicid && current.musickey == session.musickey
-                });
-                if !still_same {
-                    continue;
-                }
-                client.set_session(Some(next.clone()));
-                if let Err(error) = store.save(&next) {
-                    tracing::warn!(error = %error, "failed to persist refreshed QQ Music session");
-                }
-                let _ = events_tx
-                    .send(AppEvent::SessionRefreshed { session: next })
-                    .await;
-            }
-            Ok(None) => {
-                retry_after = now + Duration::from_secs(6 * 60 * 60);
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "automatic QQ Music session refresh failed");
-                retry_after = now + Duration::from_secs(30 * 60);
-            }
-        }
+fn account_profile_from_session(session: &Session) -> AccountProfile {
+    AccountProfile {
+        musicid: session.musicid.clone(),
+        nickname: if session.nickname.is_empty() {
+            "QQ 音乐用户".into()
+        } else {
+            session.nickname.clone()
+        },
+        avatar_url: session.avatar_url.clone(),
     }
 }

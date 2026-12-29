@@ -16,7 +16,7 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui-kit", "dep:image"]
+desktop = ["dep:gpui-kit", "dep:image", "dep:ksni"]
 
 [dependencies]
 anyhow = "1"
@@ -25,6 +25,7 @@ base64 = "0.22"
 dirs = "6"
 futures-util = "0.3"
 gpui-kit = { version = "1.2.0", optional = true }
+ksni = { version = "0.4", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls", "stream"] }

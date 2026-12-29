@@ -19,9 +19,15 @@ impl QqMusicApp {
             .gap_2()
             .w_full()
             .child(
-                div()
-                    .flex_1()
-                    .child(Input::new(&self.search_input).cleanable(true).w_full()),
+                div().flex_1().child(
+                    Input::new(
+                        self.search_input
+                            .as_ref()
+                            .expect("search input is bound to a window"),
+                    )
+                    .cleanable(true)
+                    .w_full(),
+                ),
             )
             .child(
                 div()
@@ -74,7 +80,7 @@ impl QqMusicApp {
                                     .px_3()
                                     .py_1()
                                     .rounded_full()
-                                    .bg(if self.client.is_logged_in() {
+                                    .bg(if self.services.client.is_logged_in() {
                                         ACCENT_DARK
                                     } else {
                                         CARD
@@ -82,12 +88,12 @@ impl QqMusicApp {
                                     .border_1()
                                     .border_color(BORDER)
                                     .text_xs()
-                                    .text_color(if self.client.is_logged_in() {
+                                    .text_color(if self.services.client.is_logged_in() {
                                         ACCENT
                                     } else {
                                         MUTED
                                     })
-                                    .child(if self.client.is_logged_in() {
+                                    .child(if self.services.client.is_logged_in() {
                                         "已登录"
                                     } else {
                                         "匿名浏览"

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use crate::audio::AudioEvent;
 use crate::qqmusic::{Lyrics, PlaylistSummary, QqMusicError, Quality, SearchResult, Track};
 use crate::session::{AccountProfile, Session};
+use crate::session_supervisor::SessionEvent;
 
 #[derive(Debug, Clone)]
 pub(super) struct UiError {
@@ -115,6 +116,7 @@ pub(super) enum AppEvent {
         url: String,
         path: Option<PathBuf>,
     },
+    SessionReady,
     SessionRefreshed {
         session: Session,
     },
@@ -122,4 +124,22 @@ pub(super) enum AppEvent {
         error: UiError,
     },
     Audio(AudioEvent),
+}
+
+impl From<SessionEvent> for AppEvent {
+    fn from(event: SessionEvent) -> Self {
+        match event {
+            SessionEvent::Ready => Self::SessionReady,
+            SessionEvent::Refreshed { session } => Self::SessionRefreshed { session: *session },
+            SessionEvent::RefreshFailed {
+                message,
+                needs_login,
+            } => Self::SessionRefreshFailed {
+                error: UiError {
+                    message,
+                    needs_login,
+                },
+            },
+        }
+    }
 }

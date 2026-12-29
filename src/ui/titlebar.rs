@@ -47,7 +47,7 @@ impl QqMusicApp {
                             .bg(rgba(0x31c48d22))
                             .text_xs()
                             .text_color(ACCENT)
-                            .child(if self.client.is_logged_in() {
+                            .child(if self.services.client.is_logged_in() {
                                 "已登录 · 会话已保存"
                             } else {
                                 "未登录"

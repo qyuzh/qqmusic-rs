@@ -70,6 +70,32 @@ impl MusicClient {
         }
     }
 
+    pub fn update_session<F>(&self, update: F) -> Option<Session>
+    where
+        F: FnOnce(&mut Session),
+    {
+        let mut guard = self.session.write().ok()?;
+        let session = guard.as_mut()?;
+        update(session);
+        Some(session.clone())
+    }
+
+    /// Atomically replace a session only if its credentials are still the ones
+    /// the caller started from. This prevents a concurrent logout or QR login
+    /// from being overwritten by a late refresh response.
+    pub fn replace_session_if_matches(&self, expected: &Session, next: Session) -> bool {
+        let Ok(mut guard) = self.session.write() else {
+            return false;
+        };
+        let still_same = guard.as_ref().is_some_and(|current| {
+            current.musicid == expected.musicid && current.musickey == expected.musickey
+        });
+        if still_same {
+            *guard = Some(next);
+        }
+        still_same
+    }
+
     pub fn is_logged_in(&self) -> bool {
         self.session().is_some()
     }
@@ -285,5 +311,58 @@ impl MusicClient {
 
         let data = if data.is_null() { req.clone() } else { data };
         Ok(CgiResponse { data, set_cookies })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session(musickey: &str) -> Session {
+        Session {
+            musicid: "123456789012345678".into(),
+            musickey: musickey.into(),
+            login_type: 1,
+            guid: "0123456789abcdef0123456789abcdef".into(),
+            nickname: String::new(),
+            avatar_url: String::new(),
+            openid: Some("openid".into()),
+            unionid: None,
+            refresh_token: Some("refresh-token".into()),
+            refresh_key: None,
+            access_token: None,
+            encrypt_uin: None,
+            expires_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn replace_session_is_compare_and_swap() {
+        let original = test_session("original");
+        let stale_expected = test_session("stale");
+        let replacement = test_session("replacement");
+        let client = MusicClient::new(Some(original.clone())).unwrap();
+
+        assert!(!client.replace_session_if_matches(&stale_expected, replacement.clone()));
+        assert_eq!(client.session(), Some(original.clone()));
+
+        assert!(client.replace_session_if_matches(&original, replacement.clone()));
+        assert_eq!(client.session(), Some(replacement));
+    }
+
+    #[test]
+    fn update_session_modifies_the_current_session() {
+        let client = MusicClient::new(Some(test_session("key"))).unwrap();
+
+        let updated = client
+            .update_session(|session| {
+                session.nickname = "测试账号".into();
+                session.avatar_url = "https://example.invalid/avatar.png".into();
+            })
+            .unwrap();
+
+        assert_eq!(updated.nickname, "测试账号");
+        assert_eq!(updated.avatar_url, "https://example.invalid/avatar.png");
+        assert_eq!(client.session(), Some(updated));
     }
 }

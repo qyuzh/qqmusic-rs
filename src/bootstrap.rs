@@ -1,11 +1,16 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::app_services::AppServices;
 use crate::gpui::{
-    AppContext as _, Bounds, QuitMode, TaskExt as _, WindowBounds, WindowDecorations,
-    WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, QuitMode, WindowBounds,
+    WindowDecorations, WindowOptions, px, size,
 };
 use crate::qqmusic::{MusicClient, Quality};
 use crate::session::SessionStore;
+use crate::single_instance::{Claim, claim as claim_single_instance};
+use crate::tray::{TrayCommand, spawn_tray_service};
 use crate::ui::{QqMusicApp, configure_theme};
 use tokio::runtime::Runtime;
 
@@ -83,6 +88,66 @@ fn refresh_saved_session() -> anyhow::Result<()> {
     Ok(())
 }
 
+struct WindowState {
+    handle: Option<AnyWindowHandle>,
+}
+
+fn open_main_window(
+    app: Entity<QqMusicApp>,
+    window_state: Rc<RefCell<WindowState>>,
+    window_icon: Arc<image::RgbaImage>,
+    open_login: bool,
+    cx: &mut App,
+) {
+    let bounds = Bounds::centered(None, size(px(1240.), px(780.)), cx);
+    let app_for_window = app;
+    let opening = gpui_kit::open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(960.), px(640.))),
+            titlebar: None,
+            app_owns_titlebar_drag: true,
+            window_decorations: Some(WindowDecorations::Client),
+            app_id: Some("qqmusic-rs".into()),
+            icon: Some(window_icon),
+            ..Default::default()
+        },
+        cx,
+        move |window, cx| {
+            app_for_window.update(cx, |app, cx| app.bind_window(window, cx));
+            if open_login {
+                app_for_window.update(cx, |app, cx| app.open_wechat_login(cx));
+            }
+            app_for_window
+        },
+    );
+
+    cx.spawn(async move |_cx| {
+        if let Ok((handle, _view)) = opening.await {
+            window_state.borrow_mut().handle = Some(handle);
+        }
+    })
+    .detach();
+}
+
+fn show_main_window(
+    app: Entity<QqMusicApp>,
+    window_state: Rc<RefCell<WindowState>>,
+    window_icon: Arc<image::RgbaImage>,
+    cx: &mut App,
+) {
+    if let Some(handle) = window_state.borrow().handle {
+        if handle
+            .update(cx, |_view, window, _cx| window.activate_window())
+            .is_ok()
+        {
+            return;
+        }
+        window_state.borrow_mut().handle = None;
+    }
+    open_main_window(app, window_state, window_icon, false, cx);
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -108,15 +173,30 @@ pub fn run() {
     }
 
     let open_login_on_start = std::env::args().any(|argument| argument == "--open-login");
+    let start_hidden = std::env::args().any(|argument| argument == "--hidden");
+
+    let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
+    let _instance_guard = match claim_single_instance(tray_tx.clone()) {
+        Ok(Claim::Primary(guard)) => Some(guard),
+        Ok(Claim::Existing) => {
+            tracing::info!("notified existing instance to show its main window");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "single-instance socket unavailable; continuing without it");
+            None
+        }
+    };
+
+    let services = Arc::new(AppServices::new());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .with_quit_mode(QuitMode::LastWindowClosed)
+        .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
             configure_theme(cx);
 
-            let bounds = Bounds::centered(None, size(px(1240.), px(780.)), cx);
             let window_icon = Arc::new(
                 image::load_from_memory(include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -125,28 +205,71 @@ pub fn run() {
                 .expect("decode application icon")
                 .to_rgba8(),
             );
+            let app = cx.new(|cx| QqMusicApp::new(services.clone(), cx));
+            let window_state = Rc::new(RefCell::new(WindowState { handle: None }));
 
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.), px(640.))),
-                    titlebar: None,
-                    app_owns_titlebar_drag: true,
-                    window_decorations: Some(WindowDecorations::Client),
-                    app_id: Some("qqmusic-rs".into()),
-                    icon: Some(window_icon),
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| {
-                    let app = cx.new(|cx| QqMusicApp::new(window, cx));
-                    if open_login_on_start {
-                        app.update(cx, |app, cx| app.open_wechat_login(cx));
+            let closed_state = window_state.clone();
+            cx.on_window_closed(move |_cx, window_id| {
+                let mut state = closed_state.borrow_mut();
+                if state
+                    .handle
+                    .is_some_and(|handle| handle.window_id() == window_id)
+                {
+                    state.handle = None;
+                }
+            })
+            .detach();
+
+            spawn_tray_service(tray_tx.clone());
+
+            if !start_hidden {
+                open_main_window(
+                    app.clone(),
+                    window_state.clone(),
+                    window_icon.clone(),
+                    open_login_on_start,
+                    cx,
+                );
+                cx.activate(true);
+            }
+
+            let tray_app = app.clone();
+            let tray_window_state = window_state.clone();
+            let tray_icon = window_icon.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(command) = tray_rx.recv().await {
+                    match command {
+                        TrayCommand::ShowWindow => {
+                            let app = tray_app.clone();
+                            let state = tray_window_state.clone();
+                            let icon = tray_icon.clone();
+                            cx.update(|cx| show_main_window(app, state, icon, cx));
+                        }
+                        TrayCommand::TogglePlayback => {
+                            cx.update(|cx| {
+                                tray_app.update(cx, |app, cx| app.toggle_playback(cx));
+                            });
+                        }
+                        TrayCommand::PreviousTrack => {
+                            cx.update(|cx| {
+                                tray_app.update(cx, |app, cx| app.play_previous(cx));
+                            });
+                        }
+                        TrayCommand::NextTrack => {
+                            cx.update(|cx| {
+                                tray_app.update(cx, |app, cx| app.play_next(cx));
+                            });
+                        }
+                        TrayCommand::Quit => {
+                            cx.update(|cx| {
+                                tray_app.update(cx, |app, _cx| app.prepare_for_quit());
+                                cx.quit();
+                            });
+                            break;
+                        }
                     }
-                    app
-                },
-            )
-            .detach_and_log_err(cx);
-            cx.activate(true);
+                }
+            })
+            .detach();
         });
 }

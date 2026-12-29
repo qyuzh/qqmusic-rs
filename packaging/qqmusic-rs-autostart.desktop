@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=QQ Music RS
+Comment=Start QQ Music RS in the system tray
+Exec=qqmusic-rs --hidden
+Icon=qqmusic-rs
+Terminal=false
+X-GNOME-Autostart-enabled=true

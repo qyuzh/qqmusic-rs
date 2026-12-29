@@ -247,9 +247,14 @@ impl QqMusicApp {
                                     .child("−"),
                             )
                             .child(
-                                div()
-                                    .w(px(82.))
-                                    .child(Slider::new(&self.volume_slider).w_full()),
+                                div().w(px(82.)).child(
+                                    Slider::new(
+                                        self.volume_slider
+                                            .as_ref()
+                                            .expect("volume slider is bound to a window"),
+                                    )
+                                    .w_full(),
+                                ),
                             )
                             .child(
                                 div()

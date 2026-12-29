@@ -28,6 +28,7 @@ if [[ ! -x "$BINARY" ]]; then
 fi
 
 desktop-file-validate packaging/qqmusic-rs.desktop
+desktop-file-validate packaging/qqmusic-rs-autostart.desktop
 
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qqmusic-rs-deb.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
@@ -39,6 +40,8 @@ install -Dm644 packaging/qqmusic-rs.desktop "$PKG_ROOT/usr/share/applications/$P
 install -Dm644 packaging/qqmusic-rs.metainfo.xml "$PKG_ROOT/usr/share/metainfo/$PACKAGE.metainfo.xml"
 install -Dm644 packaging/copyright "$PKG_ROOT/usr/share/doc/$PACKAGE/copyright"
 install -Dm644 README.md "$PKG_ROOT/usr/share/doc/$PACKAGE/README.md"
+install -Dm644 packaging/qqmusic-rs-autostart.desktop \
+    "$PKG_ROOT/usr/share/doc/$PACKAGE/examples/qqmusic-rs-autostart.desktop"
 mkdir -p "$PKG_ROOT/usr/share/doc/$PACKAGE"
 gzip -9n -c packaging/changelog > "$PKG_ROOT/usr/share/doc/$PACKAGE/changelog.Debian.gz"
 chmod 0644 "$PKG_ROOT/usr/share/doc/$PACKAGE/changelog.Debian.gz"
@@ -78,7 +81,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Installed-Size: $INSTALLED_SIZE
 Depends: $SHLIBS_DEPS, ca-certificates, libvulkan1 | libegl1
-Recommends: fonts-noto-cjk | fonts-wqy-microhei, xdg-desktop-portal
+Recommends: fonts-noto-cjk | fonts-wqy-microhei, xdg-desktop-portal, gnome-shell-ubuntu-extensions | gnome-shell-extension-appindicator
 Description: QQ Music desktop client built with Rust and GPUI
  QQ Music RS is a desktop music client prototype with search, playlists,
  lyrics, audio playback, volume control, and WeChat QR login with persistent

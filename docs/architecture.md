@@ -16,7 +16,11 @@
 src/
 ├── main.rs                      仅调用 bootstrap::run
 ├── lib.rs                       crate 入口与 desktop feature 边界
-├── bootstrap.rs                 GPUI 应用初始化、窗口创建、smoke test
+├── bootstrap.rs                 GPUI 应用、托盘窗口生命周期、smoke test
+├── app_services.rs              进程级服务容器与依赖装配
+├── session_supervisor.rs        独立后台会话续期服务与事件
+├── tray.rs                      Linux StatusNotifierItem / AppIndicator 托盘
+├── single_instance.rs           Unix Socket 单实例锁与唤醒
 ├── audio.rs                     音频线程、AudioCommand、AudioEvent
 ├── lyrics.rs                    LRC 解析与当前歌词行计算
 ├── session.rs                   会话模型、0600 权限持久化
@@ -48,18 +52,19 @@ src/
 ## 依赖方向
 
 ```text
-bootstrap ──► ui ─────────────► qqmusic ──► transport / parsing
-     │          │                   │
-     │          ├──────────────► audio
-     │          ├──────────────► lyrics
-     │          └──────────────► session
-     └──────────────────────────────────────► gpui-kit (desktop feature)
+bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic ──► transport / parsing
+     │             │                    │                 │
+     │             ├──────────────► session              └──► Tokio runtime
+     │             └──────────────► async channels
+     └──► ui ─────► AppServices / audio / lyrics / session
+              └──► gpui-kit (desktop feature)
 ```
 
 约束：
 
-- `qqmusic/`、`audio.rs`、`lyrics.rs`、`session.rs` 不依赖 GPUI。
+- `qqmusic/`、`audio.rs`、`lyrics.rs`、`session.rs`、`app_services.rs`、`session_supervisor.rs` 不依赖 GPUI。
 - `ui/` 只通过 `MusicClient` 的公开方法调用业务能力，不直接拼装 QQ 音乐 JSON。
+- `ui/` 不拥有 Tokio runtime，也不启动自动续期循环；它只把用户操作转成服务命令并消费 `AppEvent`。
 - `transport.rs` 不包含领域模型解析；`parsing.rs` 不发网络请求。
 - `catalog.rs` / `playback.rs` / `library.rs` 都是对 `MusicClient` 的领域扩展 impl。
 - `main.rs` 不承载 UI 或协议逻辑。
@@ -72,7 +77,11 @@ bootstrap ──► ui ─────────────► qqmusic ──
 - `auth_http`：微信二维码页面与长轮询 Cookie Jar
 - `download_http`：音频和封面等大文件下载
 
-`QqMusicApp` 持有 `MusicClient`、Tokio runtime、`AppEvent` channel 和 `AudioHandle`。后续如果需要接入本地曲库、第二个音乐源或测试替身，建议下一步引入：
+`AppServices` 在进程启动时创建一次，持有 Tokio runtime、`MusicClient`、`SessionStore`、`SessionSupervisor` 与服务事件接收端。GPUI 的 `QqMusicApp` 只持有 `Arc<AppServices>`、窗口绑定的 Input/Slider、音频句柄和 UI 状态；窗口关闭并重建时不会重建 HTTP 客户端、runtime 或续期监督器。
+
+`SessionSupervisor` 通过命令通道接收 `refresh_now()` / `stop()`，通过独立事件通道发送 `SessionEvent::{Ready, Refreshed, RefreshFailed}`。`ui/events.rs` 将它映射成 `AppEvent`，因此协议层与后台服务不需要了解 GPUI。
+
+后续如果需要接入本地曲库、第二个音乐源或测试替身，建议下一步引入：
 
 ```rust
 pub trait MusicProvider: Send + Sync {
@@ -82,7 +91,7 @@ pub trait MusicProvider: Send + Sync {
 }
 ```
 
-然后把 controller 中的 `MusicClient` 替换成 `Arc<dyn MusicProvider>`。当前暂不引入 trait，是为了避免在只有一个数据源时提前抽象。
+然后把 `AppServices` 中以及 controller 持有的 `MusicClient` 替换成 `Arc<dyn MusicProvider>`。当前暂不引入 trait，是为了避免在只有一个数据源时提前抽象。
 
 ## 新增功能的标准路径
 
@@ -110,6 +119,16 @@ pub trait MusicProvider: Send + Sync {
 3. `QqMusicApp::handle_event` 更新播放状态。
 4. `ui/player.rs` 只负责显示和发出命令。
 
+## 托盘与窗口生命周期
+
+- `QuitMode::Explicit`：最后一个窗口关闭时进程不退出。
+- `QqMusicApp` Entity 由 bootstrap 长期持有，不随窗口销毁。
+- `InputState` 与音量 Slider 绑定到当前窗口，窗口关闭后在新窗口通过 `bind_window` 重建；搜索关键词和音量值保存在 `QqMusicApp` 中。
+- 托盘由独立的 `ksni` Tokio 线程提供，通过 `TrayCommand` channel 向 GPUI 主线程发送显示窗口、播放控制和退出命令。
+- 关闭主窗口只销毁 GPUI Window；`AppServices`、Tokio runtime、续期监督器、音频线程、会话和队列继续存在。
+- 只有托盘“退出 QQ Music RS”会停止音频并调用 `App::quit()`。
+- 单实例监听 `$XDG_RUNTIME_DIR/qqmusic-rs/instance.sock`，第二次启动发送 `SHOW` 唤醒主窗口并退出；Listener 复用 `TrayCommand::ShowWindow`，窗口管理只有一条路径。
+
 ## 状态机边界
 
 登录、搜索、播放和歌单加载都遵循：
@@ -122,13 +141,16 @@ pub trait MusicProvider: Send + Sync {
   → GPUI repaint
 ```
 
-登录/会话续期使用 `AtomicU64` generation：
+二维码登录使用 `AtomicU64` generation：
 
 - 重新生成二维码或关闭登录浮层时递增 generation。
 - 旧轮询任务完成后不能覆盖新会话。
 - 二维码路径按 generation 隔离，避免图片缓存串台。
-- 后台 session keeper 每 5 分钟检查会话；距 `musickey` 到期不足 1 小时时调用 refresh，失败后退避 30 分钟重试。
-- 续期结果会重新写入 `SessionStore`，包括服务端轮换后的 `refresh_token` 与新的 `expires_at_ms`。
+- `SessionSupervisor` 是进程级后台服务，不随窗口销毁；启动时先检查会话并发送 `Ready`，之后每 5 分钟检查一次。
+- 距 `musickey` 到期不足 1 小时时自动 refresh；没有 `expires_at_ms` 时每 6 小时尝试一次；失败后退避 30 分钟重试。
+- 续期使用 `replace_session_if_matches` 比较旧凭据后再原子替换，避免迟到的 refresh 响应覆盖并发发生的退出登录或重新扫码结果。
+- 续期结果由监督器写入 `MusicClient` 和 `SessionStore`，包括服务端轮换后的 `refresh_token` 与新的 `expires_at_ms`；UI 收到 `SessionRefreshed` 后只更新账号显示与错误状态。
+- API 调用发现登录失效时，controller 只调用 `SessionSupervisor::refresh_now()`，不再自行创建续期任务。
 
 ## 构建与测试矩阵
 
@@ -151,7 +173,7 @@ cargo run -- --smoke-test
 ## 后续重构建议
 
 1. **Provider trait**：出现第二个数据源或需要完整 UI 测试替身时，引入 `MusicProvider`。
-2. **AppServices 容器**：把 runtime、client、audio 和 event sender 注入 controller，减少 `QqMusicApp::new` 里的装配代码。
+2. **会话协调器**：当会话写入方继续增加时，将 client、store 与比较替换逻辑封装成 `SessionService`，统一串行化持久化。
 3. **缓存策略**：把封面/音频缓存封装成 `CacheStore`，增加容量上限、LRU、失效清理。
 4. **会话安全**：迁移到系统钥匙串，敏感字段使用 `secrecy` / `zeroize`。
 5. **播放器进度拖动**：增加播放进度 Slider 与节流 seek 事件。
