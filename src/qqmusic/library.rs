@@ -1,9 +1,13 @@
+use std::future::Future;
+
 use serde_json::{Value, json};
 
 use crate::qqmusic::client::MusicClient;
 use crate::qqmusic::error::QqMusicError;
 use crate::qqmusic::models::{PlaylistSummary, Track};
-use crate::qqmusic::parsing::{first_string, normalize_track, value_to_string, value_to_u32};
+use crate::qqmusic::parsing::{
+    first_string, normalize_playlist_track, value_to_string, value_to_u32, value_to_usize,
+};
 use crate::session::AccountProfile;
 
 impl MusicClient {
@@ -86,6 +90,24 @@ impl MusicClient {
         let numeric_id = playlist_id
             .parse::<u64>()
             .map_err(|_| QqMusicError::InvalidResponse("invalid playlist id".into()))?;
+        let client = self.clone();
+        collect_playlist_tracks(PLAYLIST_PAGE_SIZE, move |song_begin, song_num| {
+            let client = client.clone();
+            async move {
+                client
+                    .fetch_playlist_page(numeric_id, song_begin, song_num)
+                    .await
+            }
+        })
+        .await
+    }
+
+    async fn fetch_playlist_page(
+        &self,
+        numeric_id: u64,
+        song_begin: usize,
+        song_num: usize,
+    ) -> Result<Value, QqMusicError> {
         let data = self
             .call_cgi(
                 "music.srfDissInfo.DissInfo",
@@ -94,8 +116,8 @@ impl MusicClient {
                     "disstid": numeric_id,
                     "dirid": 0,
                     "tag": 1,
-                    "song_begin": 0,
-                    "song_num": 100,
+                    "song_begin": song_begin,
+                    "song_num": song_num,
                     "userinfo": 1,
                     "orderlist": 1,
                     "onlysonglist": 0,
@@ -104,30 +126,138 @@ impl MusicClient {
                 true,
             )
             .await;
-        let data = match data {
-            Ok(data) => data,
+        match data {
+            Ok(data) => Ok(data),
             Err(_) => {
                 self.call_cgi(
                     "music.srfDissInfo.aiDissInfo",
                     "uniform_get_Dissinfo",
                     json!({
                         "disstid": numeric_id,
-                        "song_begin": 0,
-                        "song_num": 100,
+                        "song_begin": song_begin,
+                        "song_num": song_num,
                     }),
                     self.web_comm(None),
                     true,
                 )
-                .await?
+                .await
             }
-        };
+        }
+    }
+}
+
+const PLAYLIST_PAGE_SIZE: usize = 1000;
+
+async fn collect_playlist_tracks<F, Fut>(
+    page_size: usize,
+    mut fetch_page: F,
+) -> Result<Vec<Track>, QqMusicError>
+where
+    F: FnMut(usize, usize) -> Fut,
+    Fut: Future<Output = Result<Value, QqMusicError>>,
+{
+    let page_size = page_size.max(1);
+    let mut tracks = Vec::new();
+    let mut song_begin = 0;
+
+    loop {
+        let data = fetch_page(song_begin, page_size).await?;
         let list = data
             .get("songlist")
             .or_else(|| data.get("song_list"))
             .or_else(|| data.get("list"))
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Ok(list.iter().filter_map(normalize_track).collect())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let page_count = list.len();
+        tracks.extend(list.iter().filter_map(normalize_playlist_track));
+
+        if page_count == 0 {
+            break;
+        }
+
+        let next_begin = song_begin.saturating_add(page_count);
+        if next_begin == song_begin {
+            break;
+        }
+        let total = data
+            .get("total_song_num")
+            .or_else(|| data.get("songnum"))
+            .and_then(value_to_usize);
+        let has_more = data
+            .get("hasmore")
+            .and_then(value_to_usize)
+            .map(|value| value != 0);
+        let has_next_page = has_more
+            .unwrap_or_else(|| total.map_or(page_count >= page_size, |total| next_begin < total));
+        if !has_next_page || total.is_some_and(|total| next_begin >= total) {
+            break;
+        }
+        song_begin = next_begin;
+    }
+
+    Ok(tracks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playlist_page(begin: usize, count: usize, total: usize) -> Value {
+        let songlist = (begin..begin + count)
+            .map(|index| {
+                if index == 381 {
+                    json!({
+                        "mid": "",
+                        "id": index + 1,
+                        "title": "无版权歌曲",
+                    })
+                } else {
+                    json!({
+                        "mid": format!("mid-{index}"),
+                        "id": index + 1,
+                        "name": format!("歌曲 {}", index + 1),
+                    })
+                }
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "hasmore": usize::from(begin + count < total),
+            "total_song_num": total,
+            "songlist": songlist,
+        })
+    }
+
+    #[tokio::test]
+    async fn playlist_tracks_collects_every_page() {
+        let total = 610;
+        let page_size = 100;
+        let mut requested = Vec::new();
+
+        let tracks = collect_playlist_tracks(page_size, |begin, size| {
+            requested.push((begin, size));
+            let count = (total - begin).min(size);
+            std::future::ready(Ok(playlist_page(begin, count, total)))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(tracks.len(), total);
+        assert_eq!(tracks.first().unwrap().mid, "mid-0");
+        assert_eq!(tracks.last().unwrap().mid, "mid-609");
+        assert_eq!(tracks[381].mid, "");
+        assert_eq!(tracks[381].title, "无版权歌曲");
+        assert_eq!(
+            requested,
+            vec![
+                (0, 100),
+                (100, 100),
+                (200, 100),
+                (300, 100),
+                (400, 100),
+                (500, 100),
+                (600, 100),
+            ]
+        );
     }
 }

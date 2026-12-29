@@ -4,10 +4,37 @@ use serde_json::Value;
 use crate::qqmusic::models::{Album, Artist, Track, album_cover_url};
 
 pub(super) fn normalize_track(value: &Value) -> Option<Track> {
-    let mid = first_string(value, &["mid", "songmid", "songMid", "song_mid"])?;
+    let mid = track_mid(value);
     if mid.is_empty() {
         return None;
     }
+    Some(normalize_track_fields(value, mid))
+}
+
+// Liked playlists can retain unavailable songs whose upstream MID is blank.
+// Keep those rows visible so the list matches the account's playlist count;
+// playback still rejects them at the stream boundary because no MID exists.
+pub(super) fn normalize_playlist_track(value: &Value) -> Option<Track> {
+    let mid = track_mid(value);
+    if mid.is_empty() {
+        let has_title = first_string(value, &["title", "name", "songname", "songName"]).is_some();
+        let has_song_id = value
+            .get("id")
+            .or_else(|| value.get("songid"))
+            .and_then(value_to_u64)
+            .is_some_and(|id| id > 0);
+        if !has_title && !has_song_id {
+            return None;
+        }
+    }
+    Some(normalize_track_fields(value, mid))
+}
+
+fn track_mid(value: &Value) -> String {
+    first_string(value, &["mid", "songmid", "songMid", "song_mid"]).unwrap_or_default()
+}
+
+fn normalize_track_fields(value: &Value, mid: String) -> Track {
     let title = first_string(value, &["title", "name", "songname", "songName"])
         .map(|title| strip_html(&title))
         .unwrap_or_else(|| "未知歌曲".into());
@@ -76,7 +103,7 @@ pub(super) fn normalize_track(value: &Value) -> Option<Track> {
         .map(|value| value > 0)
         .unwrap_or(false);
 
-    Some(Track {
+    Track {
         mid,
         song_id,
         title,
@@ -91,7 +118,7 @@ pub(super) fn normalize_track(value: &Value) -> Option<Track> {
         media_mid,
         cover_url,
         pay_play,
-    })
+    }
 }
 
 pub(super) fn first_string(value: &Value, keys: &[&str]) -> Option<String> {
@@ -212,6 +239,22 @@ mod tests {
         assert_eq!(track.artist_names(), "周杰伦");
         assert_eq!(track.media_mid, "003Qui1q2u1Zho");
         assert!(track.cover_url.contains("000MkMni19ClKG"));
+    }
+
+    #[test]
+    fn playlist_track_keeps_unavailable_song_without_mid() {
+        let raw = json!({
+            "id": 1495398395,
+            "mid": "",
+            "title": "童话镇",
+            "singer": [{"name": "陈一发儿"}]
+        });
+        assert!(normalize_track(&raw).is_none());
+
+        let track = normalize_playlist_track(&raw).unwrap();
+        assert_eq!(track.mid, "");
+        assert_eq!(track.song_id, 1495398395);
+        assert_eq!(track.title, "童话镇");
     }
 
     #[test]
