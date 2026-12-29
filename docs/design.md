@@ -1,0 +1,125 @@
+# 设计：QQ Music RS 桌面客户端
+
+> 本文记录跨模块边界、核心概念、关键流程、不变量和设计取舍。用户行为与验收标准见 [requirements.md](requirements.md)，用户使用说明见 [README.md](../README.md)。
+
+## 目标与非目标
+
+- 目标：
+  - 让协议、会话、后台服务和 GPUI 界面解耦，核心库可以脱离桌面栈编译；
+  - 让登录会话、自动续期、音频和单实例生命周期在主窗口关闭后继续工作；
+  - 让网络、音频等阻塞能力离开 GPUI 主线程，通过明确的事件通道回到界面；
+  - 为后续增加接口、页面、播放器能力和缓存策略保留稳定扩展点。
+- 非目标：
+  - 不实现腾讯客户端协议之外的鉴权绕过、DRM 绕过或内容授权；
+  - 不预先为每个模块制造 trait、泛型或独立 crate；
+  - 不把桌面窗口状态和协议领域状态混在一起；
+  - 当前不提供独立后台 daemon、跨平台系统托盘抽象或云同步。
+
+## 核心概念与职责
+
+- `bootstrap`：进程边界。处理命令行诊断入口、单实例、`AppServices` 创建、GPUI 应用启动、窗口创建/重建、托盘命令转发和退出收尾。
+- `AppServices`：进程级服务容器。持有 Tokio runtime、`MusicClient`、`SessionStore`、`SessionSupervisor` 和服务事件接收端；生命周期长于任意主窗口，避免窗口重建时重复创建连接和后台任务。
+- `SessionSupervisor`：唯一的后台会话续期服务。定时检查会话、调用 refresh、比较替换当前会话、持久化轮换凭证，并通过 `SessionEvent` 报告 `Ready`、`Refreshed`、`RefreshFailed`。
+- `MusicClient`：QQ 音乐协议边界。封装 HTTP 客户端、Cookie Jar、会话读写、CGI 调用，以及搜索、登录、歌单、音源和歌词等领域方法；不依赖 GPUI。
+- `SessionStore`：会话持久化边界。读写 `session.json`，负责 Unix 私有权限和替换写文件，不负责登录流程或业务状态转换。
+- `QqMusicApp`：GPUI 应用实体。保存窗口绑定的控件、页面、播放队列、登录浮层和 UI 事件状态；通过 `AppServices` 启动后台任务，通过 `AppEvent`/`AudioEvent` 更新自己，不拥有 runtime 或续期循环。
+- `AudioHandle` / `AudioCommand` / `AudioEvent`：音频线程边界。UI 发送播放、暂停、切歌和音量命令，音频线程解码播放并回传进度、结束、错误和不可用事件。
+- `TrayCommand` / `single_instance`：桌面进程边界。托盘和 Unix Socket 只发送显示窗口、播放控制或退出命令，窗口管理逻辑集中在 bootstrap。
+- `WindowLayout` / `WindowLayoutStore`：主窗口几何偏好边界。只保存普通状态的内层宽高，读取时校验范围，恢复时由当前显示器重新居中；不保存屏幕坐标。
+- `ui/`：GPUI 呈现与交互层。`mod.rs` 负责状态和根布局，`controller.rs` 负责事件状态机，`events.rs` 定义界面事件，其余文件只负责单个区域的渲染。
+- `qqmusic/`：协议和领域层。`client.rs` 是 CGI/comm/会话核心，`auth.rs` 是扫码与 refresh，`catalog.rs`、`playback.rs`、`library.rs` 按领域扩展 `MusicClient`；`transport.rs` 放协议常量与 URL 安全，`parsing.rs` 做纯响应规范化，`models.rs` 放领域类型。
+
+## 依赖方向与 Feature 边界
+
+```text
+bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic ──► transport / parsing
+     │             │                    │                 │
+     │             ├──────────────► session              └──► Tokio runtime
+     │             └──────────────► async channels
+     ├──► ui ─────► AppServices / audio / lyrics / session
+     ├──► tray / single_instance / window_layout
+     └──► gpui-kit (desktop feature)
+```
+
+必须保持的边界：
+
+- `qqmusic/`、`audio.rs`、`lyrics.rs`、`session.rs`、`app_services.rs`、`session_supervisor.rs` 不依赖 GPUI 或桌面专用 crate。
+- `desktop` feature 负责引入 GPUI、托盘和图像/图标相关依赖；关闭它时核心库仍可通过 `cargo check --no-default-features --lib`。
+- `ui/` 不拼装 QQ 音乐 JSON，不拥有 Tokio runtime，也不启动自动续期循环。
+- `transport.rs` 不包含领域模型解析；`parsing.rs` 不发网络请求；`main.rs` 只调用 `bootstrap::run()`。
+- 新增 QQ 音乐能力优先在 `qqmusic/` 增加领域方法，再由 `ui/events.rs` 增加事件、`controller.rs` 触发任务，避免把协议逻辑散落到页面渲染代码。
+
+## 关键流程与不变量
+
+### 进程启动与单实例
+
+1. `bootstrap::run()` 先处理独立的命令行诊断入口，再初始化日志和单实例检查。
+2. 首个进程获取 `$XDG_RUNTIME_DIR/qqmusic-rs/instance.sock`；重复进程发送 `SHOW`，收到确认后退出。
+3. 主进程创建一次 `AppServices`，然后在 GPUI 应用中创建长期持有的 `QqMusicApp` 实体。
+4. 启动托盘服务；未指定 `--hidden` 时打开主窗口，`--hidden` 时仅驻留托盘。
+
+不变量：同一用户会话最多只有一个应用实例；窗口、托盘和后台服务共享同一个 `AppServices`，而不是每个窗口各自创建一套 runtime/client。
+
+### 窗口生命周期与尺寸
+
+1. GPUI 使用 `QuitMode::Explicit`。关闭主窗口时只清理窗口句柄和窗口绑定控件，不结束进程、音频线程或续期服务。
+2. 再次从托盘显示窗口时，通过 `QqMusicApp::bind_window` 为当前窗口重新创建 InputState、音量 Slider 和窗口边界监听。
+3. `QqMusicApp` 通过 `observe_window_bounds` 跟踪普通状态下的内层尺寸；最大化或全屏期间保留上次普通尺寸。
+4. 关闭窗口或从托盘退出时，bootstrap 将最新尺寸交给后台阻塞任务写入配置目录下的 `qqmusic-rs/window.json`；下次打开窗口时读取、校验并居中创建，窗口位置不持久化。
+
+不变量：界面状态（搜索词、音量、队列、账号、最近播放）属于 `QqMusicApp`，窗口控件属于当前 Window；窗口销毁不得导致后台服务或会话丢失。
+
+### 微信登录与账号加载
+
+1. `ui/controller.rs` 通过 `MusicClient::create_wechat_qr` 生成二维码并保存本地图片，GPUI 只渲染本地文件。
+2. controller 轮询扫码状态；`Scanned` 后带 `last=404` 继续轮询，授权成功后用一次性 code 换取 session。
+3. `QrConfirmed` 将 session 保存到 `SessionStore`、写入 `MusicClient` 并更新账号显示，再加载用户信息和歌单。
+4. 每次打开/关闭/重生成二维码都会递增 `AtomicU64` generation；旧轮询结果不能覆盖新的登录状态。
+
+不变量：二维码 uuid、code、musickey 和 refresh 凭证不进入日志；窗口销毁或登录浮层关闭不能把旧扫码结果写回当前会话。
+
+### 会话续期
+
+1. `SessionSupervisor` 在启动时检查当前会话，必要时先 refresh，再发送 `SessionEvent::Ready`。
+2. 服务每 5 分钟检查一次：有 `expires_at_ms` 且距到期不足 1 小时时续期；没有过期时间时每 6 小时尝试一次；失败后 30 分钟再试。
+3. refresh 同时尝试 Web 与 Android 线路；成功后使用 `MusicClient::replace_session_if_matches` 做凭据比较替换，确保迟到的响应不会覆盖退出登录或重新扫码产生的新会话。
+4. 监督器保存轮换后的 session 并发送 `Refreshed`；UI 只更新账号显示和错误状态，不自行写回会话。启动检查和显式 `refresh_now()` 的认证错误通过 `RefreshFailed` 通知 UI 重新登录；周期性检查失败会记录日志并按 30 分钟退避，后续 API 认证错误可再次触发即时续期。
+
+不变量：自动续期只有一个后台所有者；会话替换必须基于旧凭据比较，不能在旧请求完成后无条件覆盖当前会话。
+
+### 搜索、播放与音频
+
+1. 用户操作由 `QqMusicApp` 转成命令，网络请求在 `AppServices.runtime` 上执行，结果以 `AppEvent` 返回。
+2. 搜索优先请求桌面搜索接口，限流或空结果时回退到公开 Web 接口；原始响应先在协议层规范化，再变成 `Track`/`SearchResult`。
+3. 播放流程先解析音源，再下载到本地音频缓存，最后通过 `AudioHandle` 发送 `PlayFile`；音频线程通过 `AudioEvent` 回传进度、暂停、结束和错误。
+4. 封面同样由后台下载到缓存，再由 GPUI 渲染本地文件，避免依赖 GPUI 原生远端图片客户端。
+
+不变量：GPUI 主线程不阻塞网络和音频；没有可用音频设备时应用仍可启动，界面显示不可用状态；播放队列和当前播放状态保存在应用实体中。
+
+### 托盘与退出
+
+1. 托盘线程运行 `ksni` StatusNotifierItem 服务，菜单只发送 `TrayCommand`，不直接操作 GPUI 或会话。
+2. `ShowWindow` 复用 bootstrap 的窗口创建/唤醒路径；播放控制和退出命令在 GPUI 主线程执行。
+3. 退出前先保存最新窗口尺寸，停止音频并停止续期服务，再调用 `App::quit()`。
+
+不变量：关闭窗口不是退出；只有托盘“退出 QQ Music RS”或显式进程终止才结束整个驻留进程。
+
+## 关键决策与取舍
+
+- **进程内后台服务，而不是独立 daemon**：复用已常驻的托盘进程、音频线程和会话状态，减少 IPC 与安装复杂度；代价是只有托盘/进程存活时后台续期才运行。
+- **`AppServices` 跨窗口存活**：避免窗口重建导致 HTTP 客户端、runtime 和会话监督器重建；代价是 bootstrap 必须明确管理服务生命周期。
+- **显式会话监督器 + 比较替换**：把 refresh 的定时、退避和持久化集中在一个所有者，避免 UI 和后台同时刷新；代价是增加命令/事件通道，需要用测试覆盖时序。
+- **本地文件会话存储（当前阶段）**：原型阶段使用 0600 权限的 JSON 文件，便于排查和跨平台；后续应迁移到系统钥匙串并收紧密码学边界。
+- **封面本地缓存**：GPUI 原生远端图片能力有限且不便控制网络边界，因此由 Rust 下载后渲染本地文件；代价是需要后续增加容量和失效策略。
+- **暂不引入 `MusicProvider` trait**：当前只有一个 QQ 音乐来源，先用 `MusicClient` 的领域 impl 保持简单；出现第二数据源或需要完整测试替身时再抽象。
+- **只持久化窗口尺寸，不持久化位置**：显示器和缩放变化后旧坐标可能把窗口放到屏幕外；用当前显示器居中恢复更可靠。
+- **核心库与桌面 feature 分离**：让协议、会话和音频相关逻辑可以在无 GPUI 环境下编译和测试；代价是新增桌面依赖时必须通过 feature 显式引入。
+
+## 当前约束与演进方向
+
+- 会话存储还不是系统钥匙串；`session.json` 的原子写入、错误传播和跨进程刷新互斥是下一阶段需要强化的边界。
+- 周期性自动续期失败目前主要通过日志和退避处理；后续需要为非模态错误状态和重新登录提示定义更完整的 UI 反馈。
+- 封面和音频缓存目前没有容量上限/LRU；需要在不影响播放路径的前提下加入清理策略。
+- `MusicClient` 仍直接承担协议与领域扩展；出现第二数据源或复杂 UI 测试需求时再引入 provider 抽象。
+- 播放进度拖动、系统媒体键、本地曲库、歌单编辑和自动更新不属于当前基线。
+- 详细的开发命令、质量门槛和修改边界由仓库根目录的 [AGENTS.md](../AGENTS.md) 规定。
