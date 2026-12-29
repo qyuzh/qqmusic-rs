@@ -1,5 +1,5 @@
 use super::*;
-use crate::gpui::{Context, Window};
+use crate::gpui::{Context, Window, point, px};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
@@ -100,6 +100,11 @@ impl QqMusicApp {
             lyrics_mid: None,
             lyrics: Vec::new(),
             lyrics_error: None,
+            lyrics_scroll: ScrollHandle::new(),
+            lyrics_scroll_padding: (8., 8.),
+            lyrics_centered_line: None,
+            lyrics_center_retry_scheduled: false,
+            lyrics_window_height: 0.,
             audio_unavailable: None,
             cover_paths: HashMap::new(),
             login_visible: false,
@@ -639,6 +644,9 @@ impl QqMusicApp {
         self.lyrics_mid = Some(mid.to_string());
         self.lyrics.clear();
         self.lyrics_error = None;
+        self.lyrics_scroll = ScrollHandle::new();
+        self.lyrics_centered_line = None;
+        self.lyrics_scroll.set_offset(point(px(0.), px(0.)));
         let client = self.services.client.clone();
         let tx = self.events_tx.clone();
         let mid = mid.to_string();

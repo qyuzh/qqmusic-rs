@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::gpui::prelude::*;
-use crate::gpui::{Context, Entity, IntoElement, Render, Subscription, Task, Window, div, px};
+use crate::gpui::{
+    Context, Entity, IntoElement, Render, ScrollHandle, Subscription, Task, Window, div, px,
+};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::slider::SliderState;
 
@@ -73,6 +75,11 @@ pub(crate) struct QqMusicApp {
     lyrics_mid: Option<String>,
     lyrics: Vec<LyricLine>,
     lyrics_error: Option<String>,
+    lyrics_scroll: ScrollHandle,
+    lyrics_scroll_padding: (f32, f32),
+    lyrics_centered_line: Option<usize>,
+    lyrics_center_retry_scheduled: bool,
+    lyrics_window_height: f32,
     audio_unavailable: Option<String>,
     cover_paths: HashMap<String, PathBuf>,
 
@@ -83,13 +90,15 @@ pub(crate) struct QqMusicApp {
 }
 
 impl Render for QqMusicApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main_content = match self.page {
             Page::Search => self.render_search_page(cx),
             Page::Library => self.render_library_page(cx),
         };
         let player_bar = self.render_player_bar(cx);
-        let right_panel = self.right_panel_open.then(|| self.render_right_panel(cx));
+        let right_panel = self
+            .right_panel_open
+            .then(|| self.render_right_panel(window, cx));
         let login_overlay = self.login_visible.then(|| self.render_login_overlay(cx));
 
         div()
