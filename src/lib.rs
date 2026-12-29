@@ -11,6 +11,8 @@ pub mod session_supervisor;
 #[cfg(feature = "desktop")]
 pub mod bootstrap;
 #[cfg(feature = "desktop")]
+mod playback_mode;
+#[cfg(feature = "desktop")]
 pub mod single_instance;
 #[cfg(feature = "desktop")]
 pub mod tray;

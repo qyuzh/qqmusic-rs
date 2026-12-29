@@ -1,4 +1,5 @@
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use image::GenericImageView as _;
 use ksni::{Icon, MenuItem, Tray, TrayMethods, menu::StandardItem};
@@ -14,6 +15,7 @@ pub enum TrayCommand {
 
 struct QqMusicTray {
     command_tx: async_channel::Sender<TrayCommand>,
+    quitting: Arc<AtomicBool>,
 }
 
 impl QqMusicTray {
@@ -81,7 +83,13 @@ impl Tray for QqMusicTray {
             MenuItem::Separator,
             StandardItem {
                 label: "退出 QQ Music RS".into(),
-                activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::Quit)),
+                activate: Box::new({
+                    let quitting = self.quitting.clone();
+                    move |tray: &mut Self, _| {
+                        quitting.store(true, Ordering::SeqCst);
+                        tray.send(TrayCommand::Quit);
+                    }
+                }),
                 ..Default::default()
             }
             .into(),
@@ -91,7 +99,10 @@ impl Tray for QqMusicTray {
 
 /// Start the Linux StatusNotifierItem service on a dedicated Tokio thread.
 /// Failure is non-fatal: the app still runs normally if no tray host exists.
-pub fn spawn_tray_service(command_tx: async_channel::Sender<TrayCommand>) {
+pub fn spawn_tray_service(
+    command_tx: async_channel::Sender<TrayCommand>,
+    quitting: Arc<AtomicBool>,
+) {
     let spawn_result = std::thread::Builder::new()
         .name("qqmusic-tray".into())
         .spawn(move || {
@@ -106,7 +117,10 @@ pub fn spawn_tray_service(command_tx: async_channel::Sender<TrayCommand>) {
                 }
             };
             runtime.block_on(async move {
-                let tray = QqMusicTray { command_tx };
+                let tray = QqMusicTray {
+                    command_tx,
+                    quitting,
+                };
                 match tray.spawn().await {
                     Ok(_handle) => {
                         tracing::info!("StatusNotifierItem tray service started");

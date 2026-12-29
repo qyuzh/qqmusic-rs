@@ -22,8 +22,9 @@
 - `SessionSupervisor`：唯一的后台会话续期服务。定时检查会话、调用 refresh、比较替换当前会话、持久化轮换凭证，并通过 `SessionEvent` 报告 `Ready`、`Refreshed`、`RefreshFailed`。
 - `MusicClient`：QQ 音乐协议边界。封装 HTTP 客户端、Cookie Jar、会话读写、CGI 调用，以及搜索、登录、歌单、音源和歌词等领域方法；不依赖 GPUI。
 - `SessionStore`：会话持久化边界。读写 `session.json`，负责 Unix 私有权限和替换写文件，不负责登录流程或业务状态转换。
-- `QqMusicApp`：GPUI 应用实体。保存窗口绑定的控件、页面、播放队列、登录浮层和 UI 事件状态；通过 `AppServices` 启动后台任务，通过 `AppEvent`/`AudioEvent` 更新自己，不拥有 runtime 或续期循环。
-- `AudioHandle` / `AudioCommand` / `AudioEvent`：音频线程边界。UI 发送播放、暂停、切歌和音量命令，音频线程解码播放并回传进度、结束、错误和不可用事件。
+- `QqMusicApp`：GPUI 应用实体。保存窗口绑定的控件、页面、播放队列、播放模式、登录浮层和 UI 事件状态；通过 `AppServices` 启动后台任务，通过 `AppEvent`/`AudioEvent` 更新自己，不拥有 runtime 或续期循环。
+- `PlaybackMode` / `PlaybackModePersistence`：播放顺序偏好边界。负责顺序播放、随机播放和单曲循环的队列推进规则，并把用户上次选择异步持久化到 `playback.json`；不保存队列内容。
+- `AudioHandle` / `AudioCommand` / `AudioEvent`：音频线程边界。UI 发送播放、暂停、切歌、跳转和音量命令，音频线程解码播放并回传进度、结束、错误和不可用事件。
 - `TrayCommand` / `single_instance`：桌面进程边界。托盘和 Unix Socket 只发送显示窗口、播放控制或退出命令，窗口管理逻辑集中在 bootstrap。
 - `WindowLayout` / `WindowLayoutStore`：主窗口几何偏好边界。只保存普通状态的内层宽高，读取时校验范围，恢复时由当前显示器重新居中；不保存屏幕坐标。
 - `ui/`：GPUI 呈现与交互层。`mod.rs` 负责状态和根布局，`controller.rs` 负责事件状态机，`events.rs` 定义界面事件，其余文件只负责单个区域的渲染。
@@ -37,7 +38,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
      │             ├──────────────► session              └──► Tokio runtime
      │             └──────────────► async channels
      ├──► ui ─────► AppServices / audio / lyrics / session
-     ├──► tray / single_instance / window_layout
+     ├──► tray / single_instance / window_layout / playback_mode
      └──► gpui-kit (desktop feature)
 ```
 
@@ -54,18 +55,18 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 ### 进程启动与单实例
 
 1. `bootstrap::run()` 先处理独立的命令行诊断入口，再初始化日志和单实例检查。
-2. 首个进程获取 `$XDG_RUNTIME_DIR/qqmusic-rs/instance.sock`；重复进程发送 `SHOW`，收到确认后退出。
+2. 首个进程获取 `$XDG_RUNTIME_DIR/qqmusic-rs/instance.sock`；重复进程发送 `SHOW`，收到确认后退出。退出流程开始时会立即标记 shutting down、关闭监听并移除 Socket；关闭中的监听对唤醒请求返回 `RETRY`，新进程短暂重试后接管。
 3. 主进程创建一次 `AppServices`，然后在 GPUI 应用中创建长期持有的 `QqMusicApp` 实体。
 4. 启动托盘服务；未指定 `--hidden` 时打开主窗口，`--hidden` 时仅驻留托盘。
 
-不变量：同一用户会话最多只有一个应用实例；窗口、托盘和后台服务共享同一个 `AppServices`，而不是每个窗口各自创建一套 runtime/client。
+不变量：同一用户会话最多只有一个应用实例；旧实例显式关闭后不得再响应 `SHOW`，也不得删除已被新实例重新绑定的 Socket；窗口、托盘和后台服务共享同一个 `AppServices`，而不是每个窗口各自创建一套 runtime/client。
 
 ### 窗口生命周期与尺寸
 
 1. GPUI 使用 `QuitMode::Explicit`。关闭主窗口时只清理窗口句柄和窗口绑定控件，不结束进程、音频线程或续期服务。
 2. 再次从托盘显示窗口时，通过 `QqMusicApp::bind_window` 为当前窗口重新创建 InputState、音量 Slider 和窗口边界监听。
 3. `QqMusicApp` 通过 `observe_window_bounds` 跟踪普通状态下的内层尺寸；最大化或全屏期间保留上次普通尺寸。
-4. 关闭窗口或从托盘退出时，bootstrap 将最新尺寸交给后台阻塞任务写入配置目录下的 `qqmusic-rs/window.json`；下次打开窗口时读取、校验并居中创建，窗口位置不持久化。
+4. 关闭窗口或从托盘退出时，bootstrap 将最新尺寸交给后台阻塞任务写入配置目录下的 `qqmusic-rs/window.json`；下次打开窗口时读取、校验并居中创建，窗口位置不持久化。播放模式在切换时由后台阻塞任务原子写入 `playback.json`，启动时恢复；写入串行化且始终读取最新模式，避免快速切换时旧写入覆盖新模式。
 
 不变量：界面状态（搜索词、音量、队列、账号、最近播放）属于 `QqMusicApp`，窗口控件属于当前 Window；窗口销毁不得导致后台服务或会话丢失。
 
@@ -91,7 +92,8 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 
 1. 用户操作由 `QqMusicApp` 转成命令，网络请求在 `AppServices.runtime` 上执行，结果以 `AppEvent` 返回。
 2. 搜索优先请求桌面搜索接口，限流或空结果时回退到公开 Web 接口；原始响应先在协议层规范化，再变成 `Track`/`SearchResult`。
-3. 播放流程先解析音源，再下载到本地音频缓存，最后通过 `AudioHandle` 发送 `PlayFile`；音频线程通过 `AudioEvent` 回传进度、暂停、结束和错误。
+3. 播放流程先解析音源，再下载到本地音频缓存，最后通过 `AudioHandle` 发送 `PlayFile`；进度条拖动和歌词行点击由 UI 钳制到有效时长后发送 `SeekMs`，音频线程通过 `AudioEvent` 回传进度、暂停、结束和错误。拖动期间 UI 保留本地预览位置，避免旧进度事件把滑块拉回。
+4. 播放模式只影响队列推进：顺序播放到队尾停止，随机播放选择不同曲目并维护上一首历史，单曲循环在 `Ended` 时重播已缓存的当前音频；手动上一首/下一首仍执行切歌。
 4. 封面同样由后台下载到缓存，再由 GPUI 渲染本地文件，避免依赖 GPUI 原生远端图片客户端。
 
 不变量：GPUI 主线程不阻塞网络和音频；没有可用音频设备时应用仍可启动，界面显示不可用状态；播放队列和当前播放状态保存在应用实体中。
@@ -121,5 +123,5 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 - 周期性自动续期失败目前主要通过日志和退避处理；后续需要为非模态错误状态和重新登录提示定义更完整的 UI 反馈。
 - 封面和音频缓存目前没有容量上限/LRU；需要在不影响播放路径的前提下加入清理策略。
 - `MusicClient` 仍直接承担协议与领域扩展；出现第二数据源或复杂 UI 测试需求时再引入 provider 抽象。
-- 播放进度拖动、系统媒体键、本地曲库、歌单编辑和自动更新不属于当前基线。
+- 系统媒体键、本地曲库、歌单编辑和自动更新不属于当前基线。
 - 详细的开发命令、质量门槛和修改边界由仓库根目录的 [AGENTS.md](../AGENTS.md) 规定。

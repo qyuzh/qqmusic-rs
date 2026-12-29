@@ -2,10 +2,27 @@ use super::QqMusicApp;
 use super::events::RightPanelTab;
 use super::theme::*;
 use crate::gpui::prelude::*;
-use crate::gpui::{AnyElement, Context, div, px, rgb, rgba};
+use crate::gpui::{AnyElement, Context, Window, div, px, rgb, rgba};
 use crate::qqmusic::format_duration;
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::slider::Slider;
+
+pub(super) fn playback_slider_max_seconds(duration_ms: u64) -> f32 {
+    (duration_ms as f32 / 1000.0).max(1.0)
+}
+
+pub(super) fn playback_slider_value_seconds(position_ms: u64, duration_ms: u64) -> f32 {
+    if duration_ms == 0 {
+        return 0.0;
+    }
+    (position_ms as f32 / 1000.0).clamp(0.0, duration_ms as f32 / 1000.0)
+}
+
+pub(super) fn slider_seconds_to_ms(seconds: f32, duration_ms: u64) -> u64 {
+    if !seconds.is_finite() || duration_ms == 0 {
+        return 0;
+    }
+    ((seconds.max(0.0) * 1000.0).round() as u64).min(duration_ms)
+}
 
 impl QqMusicApp {
     pub(super) fn player_panel_button(
@@ -31,12 +48,28 @@ impl QqMusicApp {
             .child(label)
             .into_any_element()
     }
-    pub(super) fn render_player_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let progress = if self.duration_ms > 0 {
-            ((self.position_ms as f32 / self.duration_ms as f32) * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
+    fn sync_playback_slider(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slider) = self.playback_slider.as_ref() else {
+            return;
         };
+        let max = playback_slider_max_seconds(self.duration_ms);
+        let value = playback_slider_value_seconds(self.position_ms, self.duration_ms);
+        slider.update(cx, |slider, cx| {
+            if (slider.max_value() - max).abs() > 0.001 {
+                slider.set_max(max, window, cx);
+            }
+            if !self.seeking_progress && (slider.value().end() - value).abs() > 0.01 {
+                slider.set_value(value, window, cx);
+            }
+        });
+    }
+
+    pub(super) fn render_player_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.sync_playback_slider(window, cx);
         let (title, artists, cover) = if let Some(track) = self.current_track.as_ref() {
             (
                 track.title.clone(),
@@ -125,7 +158,25 @@ impl QqMusicApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap_5()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("playback-mode")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(CARD)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .text_xs()
+                                    .text_color(MUTED)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(CARD_HOVER).text_color(TEXT))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_playback_mode(cx);
+                                    }))
+                                    .child(self.playback_mode.label()),
+                            )
                             .child(
                                 div()
                                     .id("player-prev")
@@ -186,11 +237,18 @@ impl QqMusicApp {
                             )
                             .child(
                                 div().flex_1().child(
-                                    Progress::new("playback-progress")
-                                        .loading(self.loading_mid.is_some())
-                                        .value(progress)
-                                        .color(ACCENT)
-                                        .w_full(),
+                                    Slider::new(
+                                        self.playback_slider
+                                            .as_ref()
+                                            .expect("playback slider is bound to a window"),
+                                    )
+                                    .accessibility_label("播放进度")
+                                    .disabled(
+                                        self.current_track.is_none()
+                                            || self.duration_ms == 0
+                                            || self.loading_mid.is_some(),
+                                    )
+                                    .w_full(),
                                 ),
                             )
                             .child(
@@ -310,5 +368,27 @@ impl QqMusicApp {
                     }),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_slider_maps_seconds_with_duration_bounds() {
+        assert_eq!(playback_slider_max_seconds(0), 1.0);
+        assert_eq!(playback_slider_max_seconds(181_500), 181.5);
+        assert_eq!(playback_slider_value_seconds(1_500, 10_000), 1.5);
+        assert_eq!(playback_slider_value_seconds(12_000, 10_000), 10.0);
+        assert_eq!(playback_slider_value_seconds(1_500, 0), 0.0);
+    }
+
+    #[test]
+    fn slider_seconds_are_clamped_to_track_duration() {
+        assert_eq!(slider_seconds_to_ms(12.34, 20_000), 12_340);
+        assert_eq!(slider_seconds_to_ms(99.0, 20_000), 20_000);
+        assert_eq!(slider_seconds_to_ms(-1.0, 20_000), 0);
+        assert_eq!(slider_seconds_to_ms(f32::NAN, 20_000), 0);
     }
 }

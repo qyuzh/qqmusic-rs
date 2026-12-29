@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::app_services::AppServices;
@@ -7,6 +8,7 @@ use crate::gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, QuitMode, WindowBounds,
     WindowDecorations, WindowOptions, px, size,
 };
+use crate::playback_mode::{PlaybackMode, PlaybackModePersistence, PlaybackModeStore};
 use crate::qqmusic::{MusicClient, Quality};
 use crate::session::SessionStore;
 use crate::single_instance::{Claim, claim as claim_single_instance};
@@ -147,6 +149,20 @@ fn load_window_layout(store: Option<&WindowLayoutStore>) -> WindowLayout {
     }
 }
 
+fn load_playback_mode(store: Option<&PlaybackModeStore>) -> PlaybackMode {
+    let Some(store) = store else {
+        return PlaybackMode::default();
+    };
+    match store.load() {
+        Ok(Some(mode)) => mode,
+        Ok(None) => PlaybackMode::default(),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to load playback mode; using sequential");
+            PlaybackMode::default()
+        }
+    }
+}
+
 fn window_bounds_for_layout(layout: WindowLayout, cx: &App) -> WindowBounds {
     WindowBounds::Windowed(Bounds::centered(
         None,
@@ -243,17 +259,20 @@ pub fn run() {
     let start_hidden = std::env::args().any(|argument| argument == "--hidden");
 
     let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
-    let _instance_guard = match claim_single_instance(tray_tx.clone()) {
-        Ok(Claim::Primary(guard)) => Some(guard),
-        Ok(Claim::Existing) => {
-            tracing::info!("notified existing instance to show its main window");
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(error = %error, "single-instance socket unavailable; continuing without it");
-            None
-        }
-    };
+    let quitting = Arc::new(AtomicBool::new(false));
+    let instance_guard = Arc::new(Mutex::new(
+        match claim_single_instance(tray_tx.clone(), quitting.clone()) {
+            Ok(Claim::Primary(guard)) => Some(guard),
+            Ok(Claim::Existing) => {
+                tracing::info!("notified existing instance to show its main window");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "single-instance socket unavailable; continuing without it");
+                None
+            }
+        },
+    ));
 
     let services = Arc::new(AppServices::new());
     let window_layout_store = match WindowLayoutStore::default_location() {
@@ -268,6 +287,16 @@ pub fn run() {
         window_layout_store,
         initial_window_layout,
     ));
+    let playback_mode_store = match PlaybackModeStore::default_location() {
+        Ok(store) => Some(store),
+        Err(error) => {
+            tracing::warn!(error = %error, "playback mode persistence unavailable");
+            None
+        }
+    };
+    let initial_playback_mode = load_playback_mode(playback_mode_store.as_ref());
+    let playback_mode_persistence =
+        PlaybackModePersistence::new(playback_mode_store, initial_playback_mode);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -284,7 +313,8 @@ pub fn run() {
                 .expect("decode application icon")
                 .to_rgba8(),
             );
-            let app = cx.new(|cx| QqMusicApp::new(services.clone(), cx));
+            let app = cx
+                .new(|cx| QqMusicApp::new(services.clone(), playback_mode_persistence.clone(), cx));
             let window_state = Rc::new(RefCell::new(WindowState {
                 handle: None,
                 layout: initial_window_layout,
@@ -310,7 +340,7 @@ pub fn run() {
             })
             .detach();
 
-            spawn_tray_service(tray_tx.clone());
+            spawn_tray_service(tray_tx.clone(), quitting.clone());
 
             if !start_hidden {
                 open_main_window(
@@ -327,6 +357,8 @@ pub fn run() {
             let tray_window_state = window_state.clone();
             let tray_icon = window_icon.clone();
             let tray_persistence = window_layout_persistence.clone();
+            let tray_instance_guard = instance_guard.clone();
+            let tray_quitting = quitting.clone();
             let tray_runtime = services.runtime.clone();
             cx.spawn(async move |cx| {
                 while let Ok(command) = tray_rx.recv().await {
@@ -357,7 +389,13 @@ pub fn run() {
                             let state = tray_window_state.clone();
                             let persistence = tray_persistence.clone();
                             let runtime = tray_runtime.clone();
+                            let instance_guard = tray_instance_guard.clone();
+                            let quitting = tray_quitting.clone();
                             cx.update(|cx| {
+                                quitting.store(true, Ordering::SeqCst);
+                                if let Some(guard) = lock_unpoisoned(&instance_guard).as_mut() {
+                                    guard.shutdown();
+                                }
                                 let handle_open = state.borrow().handle.is_some();
                                 let layout = if handle_open {
                                     app.read(cx).window_layout()

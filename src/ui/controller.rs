@@ -1,5 +1,7 @@
+use super::player::slider_seconds_to_ms;
 use super::*;
 use crate::gpui::{Context, Window, point, px};
+use crate::playback_mode::{automatic_next_index, shuffle_random, shuffled_next_index};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
@@ -7,7 +9,12 @@ use crate::session::Session;
 use crate::window_layout::WindowLayout;
 
 impl QqMusicApp {
-    pub(crate) fn new(services: Arc<AppServices>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        services: Arc<AppServices>,
+        playback_mode_persistence: Arc<PlaybackModePersistence>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let playback_mode = playback_mode_persistence.current();
         let account = services
             .client
             .session()
@@ -67,6 +74,7 @@ impl QqMusicApp {
             audio,
             search_input: None,
             volume_slider: None,
+            playback_slider: None,
             window_layout: WindowLayout::default(),
             search_query: "周杰伦".into(),
             _subscriptions: Vec::new(),
@@ -88,15 +96,20 @@ impl QqMusicApp {
             loading_playlist: false,
             queue: Vec::new(),
             queue_index: 0,
+            playback_mode,
+            playback_mode_persistence,
+            shuffle_history: Vec::new(),
             current_track: None,
             loading_mid: None,
             is_playing: false,
             is_preview: false,
+            current_audio_path: None,
             volume: 0.8,
             volume_before_mute: 0.8,
             quality: Quality::Standard,
             position_ms: 0,
             duration_ms: 0,
+            seeking_progress: false,
             lyrics_mid: None,
             lyrics: Vec::new(),
             lyrics_error: None,
@@ -151,14 +164,35 @@ impl QqMusicApp {
                 }
             },
         );
+        let playback_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.1)
+                .default_value(0.0)
+        });
+        let playback_subscription = cx.subscribe(
+            &playback_slider,
+            |this: &mut Self, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(SliderValue::Single(seconds)) => {
+                    this.preview_progress_seek(*seconds, cx);
+                }
+                SliderEvent::Release(SliderValue::Single(seconds)) => {
+                    this.commit_progress_seek(*seconds, cx);
+                }
+                _ => {}
+            },
+        );
         let window_bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
             this.capture_window_layout(window);
         });
         self.search_input = Some(search_input);
         self.volume_slider = Some(volume_slider);
+        self.playback_slider = Some(playback_slider);
         self._subscriptions = vec![
             search_subscription,
             volume_subscription,
+            playback_subscription,
             window_bounds_subscription,
         ];
     }
@@ -215,10 +249,12 @@ impl QqMusicApp {
                         self.current_track = Some(track.clone());
                         self.duration_ms = track.duration_secs as u64 * 1000;
                         self.position_ms = 0;
+                        self.seeking_progress = false;
                         self.is_preview = resolved.preview;
                         self.quality = resolved.quality;
                         self.is_playing = true;
                         self.remember_recent(track.clone());
+                        self.current_audio_path = Some(resolved.path.clone());
                         self.audio.send(AudioCommand::PlayFile(resolved.path));
                         let cover = track.resolved_cover_url();
                         if !cover.is_empty() {
@@ -406,30 +442,62 @@ impl QqMusicApp {
                     position_ms,
                     duration_ms,
                 } => {
-                    self.position_ms = position_ms;
                     if duration_ms > 0 {
                         self.duration_ms = duration_ms;
+                    }
+                    if !self.seeking_progress {
+                        self.position_ms = position_ms;
                     }
                 }
                 AudioEvent::Paused => self.is_playing = false,
                 AudioEvent::Resumed => self.is_playing = true,
                 AudioEvent::Stopped => {
                     self.is_playing = false;
+                    self.seeking_progress = false;
+                    self.current_audio_path = None;
                     self.position_ms = 0;
                 }
                 AudioEvent::Ended => {
                     self.is_playing = false;
-                    if self.queue_index + 1 < self.queue.len() {
-                        self.play_queue_index(self.queue_index + 1, cx);
-                        return;
+                    self.seeking_progress = false;
+                    match self.playback_mode {
+                        PlaybackMode::RepeatOne => {
+                            if let Some(path) = self.current_audio_path.clone() {
+                                self.position_ms = 0;
+                                self.is_playing = true;
+                                self.audio.send(AudioCommand::PlayFile(path));
+                                return;
+                            }
+                            if let Some(track) = self.queue.get(self.queue_index).cloned() {
+                                self.resolve_and_play(track, cx);
+                                return;
+                            }
+                        }
+                        PlaybackMode::Shuffle => {
+                            self.play_shuffled_next(cx);
+                            return;
+                        }
+                        PlaybackMode::Sequential => {
+                            if let Some(next) = automatic_next_index(
+                                PlaybackMode::Sequential,
+                                self.queue_index,
+                                self.queue.len(),
+                                0,
+                            ) {
+                                self.play_queue_index(next, cx);
+                                return;
+                            }
+                        }
                     }
                 }
                 AudioEvent::Error(error) => {
                     self.is_playing = false;
+                    self.seeking_progress = false;
                     self.error_message = Some(error);
                 }
                 AudioEvent::Unavailable(error) => {
                     self.is_playing = false;
+                    self.seeking_progress = false;
                     self.audio_unavailable = Some(error);
                 }
             },
@@ -502,6 +570,7 @@ impl QqMusicApp {
         };
         self.queue = self.recent_tracks.clone();
         self.queue_index = index;
+        self.shuffle_history.clear();
         self.resolve_and_play(track, cx);
     }
     pub(super) fn play_search_all(&mut self, cx: &mut Context<Self>) {
@@ -510,6 +579,7 @@ impl QqMusicApp {
         };
         self.queue = self.search_result.tracks.clone();
         self.queue_index = 0;
+        self.shuffle_history.clear();
         self.resolve_and_play(first, cx);
     }
     pub(super) fn play_playlist_all(&mut self, cx: &mut Context<Self>) {
@@ -518,6 +588,7 @@ impl QqMusicApp {
         };
         self.queue = self.playlist_tracks.clone();
         self.queue_index = 0;
+        self.shuffle_history.clear();
         self.resolve_and_play(first, cx);
     }
     pub(super) fn play_search_index(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -526,6 +597,7 @@ impl QqMusicApp {
         };
         self.queue = self.search_result.tracks.clone();
         self.queue_index = index;
+        self.shuffle_history.clear();
         self.resolve_and_play(track, cx);
     }
     pub(super) fn play_playlist_index(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -534,32 +606,93 @@ impl QqMusicApp {
         };
         self.queue = self.playlist_tracks.clone();
         self.queue_index = index;
+        self.shuffle_history.clear();
         self.resolve_and_play(track, cx);
     }
     pub(super) fn play_queue_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.play_queue_index_inner(index, true, cx);
+    }
+    fn play_queue_index_inner(
+        &mut self,
+        index: usize,
+        clear_shuffle_history: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(track) = self.queue.get(index).cloned() else {
             return;
         };
+        if clear_shuffle_history {
+            self.shuffle_history.clear();
+        }
         self.queue_index = index;
         self.resolve_and_play(track, cx);
+    }
+    fn play_shuffled_next(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let current = self.queue_index;
+        let Some(next) = shuffled_next_index(current, self.queue.len(), shuffle_random()) else {
+            return;
+        };
+        if next != current {
+            self.shuffle_history.push(current);
+        }
+        self.play_queue_index_inner(next, false, cx);
+    }
+    fn play_shuffled_previous(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        while let Some(previous) = self.shuffle_history.pop() {
+            if previous < self.queue.len() && previous != self.queue_index {
+                self.play_queue_index_inner(previous, false, cx);
+                return;
+            }
+        }
+        let Some(previous) =
+            shuffled_next_index(self.queue_index, self.queue.len(), shuffle_random())
+        else {
+            return;
+        };
+        self.play_queue_index_inner(previous, false, cx);
     }
     pub(crate) fn play_next(&mut self, cx: &mut Context<Self>) {
         if self.queue.is_empty() {
             return;
         }
-        let next = (self.queue_index + 1) % self.queue.len();
-        self.play_queue_index(next, cx);
+        match self.playback_mode {
+            PlaybackMode::Shuffle => self.play_shuffled_next(cx),
+            PlaybackMode::Sequential | PlaybackMode::RepeatOne => {
+                let next = (self.queue_index + 1) % self.queue.len();
+                self.play_queue_index(next, cx);
+            }
+        }
     }
     pub(crate) fn play_previous(&mut self, cx: &mut Context<Self>) {
         if self.queue.is_empty() {
             return;
         }
-        let previous = if self.queue_index == 0 {
-            self.queue.len() - 1
-        } else {
-            self.queue_index - 1
-        };
-        self.play_queue_index(previous, cx);
+        match self.playback_mode {
+            PlaybackMode::Shuffle => self.play_shuffled_previous(cx),
+            PlaybackMode::Sequential | PlaybackMode::RepeatOne => {
+                let previous = if self.queue_index == 0 {
+                    self.queue.len() - 1
+                } else {
+                    self.queue_index - 1
+                };
+                self.play_queue_index(previous, cx);
+            }
+        }
+    }
+    pub(super) fn cycle_playback_mode(&mut self, cx: &mut Context<Self>) {
+        let next = self.playback_mode.next();
+        self.playback_mode = next;
+        self.playback_mode_persistence.set(next);
+        self.playback_mode_persistence
+            .save_latest(&self.services.runtime);
+        self.shuffle_history.clear();
+        cx.notify();
     }
     pub(super) fn resolve_and_play(&mut self, track: Track, cx: &mut Context<Self>) {
         if self.loading_mid.as_deref() == Some(track.mid.as_str()) {
@@ -636,8 +769,41 @@ impl QqMusicApp {
         self.set_volume(next, Some(window), cx);
     }
     pub(crate) fn prepare_for_quit(&self) {
+        self.playback_mode_persistence
+            .save_latest(&self.services.runtime);
         self.audio.send(AudioCommand::Stop);
         self.services.session_supervisor.stop();
+    }
+
+    fn preview_progress_seek(&mut self, seconds: f32, cx: &mut Context<Self>) {
+        if self.current_track.is_none() || self.loading_mid.is_some() || self.duration_ms == 0 {
+            return;
+        }
+        self.seeking_progress = true;
+        self.position_ms = slider_seconds_to_ms(seconds, self.duration_ms);
+        cx.notify();
+    }
+
+    fn commit_progress_seek(&mut self, seconds: f32, cx: &mut Context<Self>) {
+        let target = slider_seconds_to_ms(seconds, self.duration_ms);
+        self.seeking_progress = false;
+        self.seek_to_ms(target, cx);
+    }
+
+    pub(super) fn seek_to_lyric(&mut self, timestamp_ms: u64, cx: &mut Context<Self>) {
+        self.seek_to_ms(timestamp_ms, cx);
+    }
+
+    fn seek_to_ms(&mut self, requested_ms: u64, cx: &mut Context<Self>) {
+        if self.current_track.is_none() || self.loading_mid.is_some() || self.duration_ms == 0 {
+            return;
+        }
+        let target = requested_ms.min(self.duration_ms);
+        self.position_ms = target;
+        self.seeking_progress = false;
+        self.lyrics_centered_line = None;
+        self.audio.send(AudioCommand::SeekMs(target));
+        cx.notify();
     }
 
     pub(super) fn load_lyrics(&mut self, mid: &str) {

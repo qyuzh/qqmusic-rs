@@ -245,7 +245,11 @@ impl QqMusicApp {
                                 .pb_1()
                                 .text_xs()
                                 .text_color(FAINT)
-                                .child(format!("顺序播放 · 共 {} 首", self.queue.len())),
+                                .child(format!(
+                                    "{} · 共 {} 首",
+                                    self.playback_mode.label(),
+                                    self.queue.len()
+                                )),
                         )
                         .child(
                             div()
@@ -290,15 +294,24 @@ impl QqMusicApp {
                         let mut lines = Vec::with_capacity(self.lyrics.len());
                         for (index, line) in self.lyrics.iter().enumerate() {
                             let is_active = active == Some(index);
+                            let timestamp_ms = line.timestamp_ms;
                             lines.push(
                                 div()
+                                    .id(("lyrics-line", index))
                                     .flex()
                                     .flex_col()
                                     .gap_1()
                                     .px_3()
                                     .py_1p5()
                                     .rounded_lg()
+                                    .cursor_pointer()
                                     .when(is_active, |this| this.bg(rgba(0x163a2dbb)))
+                                    .when(!is_active, |this| {
+                                        this.hover(|style| style.bg(CARD_HOVER))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.seek_to_lyric(timestamp_ms, cx);
+                                    }))
                                     .child(
                                         div()
                                             .text_size(px(if is_active { 16. } else { 13. }))

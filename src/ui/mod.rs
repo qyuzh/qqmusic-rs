@@ -14,6 +14,7 @@ use gpui_kit::component::slider::SliderState;
 use crate::app_services::AppServices;
 use crate::audio::{AudioCommand, AudioEvent, spawn_audio_service};
 use crate::lyrics::{LyricLine, parse_lrc};
+use crate::playback_mode::{PlaybackMode, PlaybackModePersistence};
 use crate::qqmusic::{PlaylistSummary, QqMusicError, QrPoll, Quality, SearchResult, Track};
 use crate::session::AccountProfile;
 use crate::window_layout::WindowLayout;
@@ -39,6 +40,7 @@ pub(crate) struct QqMusicApp {
     audio: crate::audio::AudioHandle,
     search_input: Option<Entity<InputState>>,
     volume_slider: Option<Entity<SliderState>>,
+    playback_slider: Option<Entity<SliderState>>,
     window_layout: WindowLayout,
     search_query: String,
     _subscriptions: Vec<Subscription>,
@@ -63,15 +65,20 @@ pub(crate) struct QqMusicApp {
 
     queue: Vec<Track>,
     queue_index: usize,
+    playback_mode: PlaybackMode,
+    playback_mode_persistence: Arc<PlaybackModePersistence>,
+    shuffle_history: Vec<usize>,
     current_track: Option<Track>,
     loading_mid: Option<String>,
     is_playing: bool,
     is_preview: bool,
+    current_audio_path: Option<PathBuf>,
     volume: f32,
     volume_before_mute: f32,
     quality: Quality,
     position_ms: u64,
     duration_ms: u64,
+    seeking_progress: bool,
     lyrics_mid: Option<String>,
     lyrics: Vec<LyricLine>,
     lyrics_error: Option<String>,
@@ -95,7 +102,7 @@ impl Render for QqMusicApp {
             Page::Search => self.render_search_page(cx),
             Page::Library => self.render_library_page(cx),
         };
-        let player_bar = self.render_player_bar(cx);
+        let player_bar = self.render_player_bar(window, cx);
         let right_panel = self
             .right_panel_open
             .then(|| self.render_right_panel(window, cx));
