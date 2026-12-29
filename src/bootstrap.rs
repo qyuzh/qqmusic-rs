@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::app_services::AppServices;
 use crate::gpui::{
@@ -12,6 +12,7 @@ use crate::session::SessionStore;
 use crate::single_instance::{Claim, claim as claim_single_instance};
 use crate::tray::{TrayCommand, spawn_tray_service};
 use crate::ui::{QqMusicApp, configure_theme};
+use crate::window_layout::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, WindowLayout, WindowLayoutStore};
 use tokio::runtime::Runtime;
 
 fn run_smoke_test() -> anyhow::Result<()> {
@@ -90,6 +91,68 @@ fn refresh_saved_session() -> anyhow::Result<()> {
 
 struct WindowState {
     handle: Option<AnyWindowHandle>,
+    layout: WindowLayout,
+}
+
+/// Serializes background layout writes and always flushes the latest observed size.
+struct WindowLayoutPersistence {
+    store: Option<WindowLayoutStore>,
+    latest: Mutex<WindowLayout>,
+    write_lock: Mutex<()>,
+}
+
+impl WindowLayoutPersistence {
+    fn new(store: Option<WindowLayoutStore>, initial: WindowLayout) -> Self {
+        Self {
+            store,
+            latest: Mutex::new(initial),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn update(&self, layout: WindowLayout) {
+        *lock_unpoisoned(&self.latest) = layout;
+    }
+
+    fn save_latest(self: &Arc<Self>, runtime: &Runtime) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let persistence = Arc::clone(self);
+        runtime.spawn_blocking(move || {
+            let _write_guard = lock_unpoisoned(&persistence.write_lock);
+            let layout = *lock_unpoisoned(&persistence.latest);
+            if let Err(error) = store.save(&layout) {
+                tracing::warn!(error = %error, "failed to save window layout");
+            }
+        });
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn load_window_layout(store: Option<&WindowLayoutStore>) -> WindowLayout {
+    let Some(store) = store else {
+        return WindowLayout::default();
+    };
+    match store.load() {
+        Ok(Some(layout)) => layout,
+        Ok(None) => WindowLayout::default(),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to load window layout; using defaults");
+            WindowLayout::default()
+        }
+    }
+}
+
+fn window_bounds_for_layout(layout: WindowLayout, cx: &App) -> WindowBounds {
+    WindowBounds::Windowed(Bounds::centered(
+        None,
+        size(px(layout.width as f32), px(layout.height as f32)),
+        cx,
+    ))
 }
 
 fn open_main_window(
@@ -99,12 +162,16 @@ fn open_main_window(
     open_login: bool,
     cx: &mut App,
 ) {
-    let bounds = Bounds::centered(None, size(px(1240.), px(780.)), cx);
+    let layout = window_state.borrow().layout;
+    let bounds = window_bounds_for_layout(layout, cx);
     let app_for_window = app;
     let opening = gpui_kit::open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(960.), px(640.))),
+            window_bounds: Some(bounds),
+            window_min_size: Some(size(
+                px(MIN_WINDOW_WIDTH as f32),
+                px(MIN_WINDOW_HEIGHT as f32),
+            )),
             titlebar: None,
             app_owns_titlebar_drag: true,
             window_decorations: Some(WindowDecorations::Client),
@@ -114,7 +181,7 @@ fn open_main_window(
         },
         cx,
         move |window, cx| {
-            app_for_window.update(cx, |app, cx| app.bind_window(window, cx));
+            app_for_window.update(cx, |app, cx| app.bind_window(window, layout, cx));
             if open_login {
                 app_for_window.update(cx, |app, cx| app.open_wechat_login(cx));
             }
@@ -189,6 +256,18 @@ pub fn run() {
     };
 
     let services = Arc::new(AppServices::new());
+    let window_layout_store = match WindowLayoutStore::default_location() {
+        Ok(store) => Some(store),
+        Err(error) => {
+            tracing::warn!(error = %error, "window layout persistence unavailable");
+            None
+        }
+    };
+    let initial_window_layout = load_window_layout(window_layout_store.as_ref());
+    let window_layout_persistence = Arc::new(WindowLayoutPersistence::new(
+        window_layout_store,
+        initial_window_layout,
+    ));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -206,16 +285,27 @@ pub fn run() {
                 .to_rgba8(),
             );
             let app = cx.new(|cx| QqMusicApp::new(services.clone(), cx));
-            let window_state = Rc::new(RefCell::new(WindowState { handle: None }));
+            let window_state = Rc::new(RefCell::new(WindowState {
+                handle: None,
+                layout: initial_window_layout,
+            }));
 
             let closed_state = window_state.clone();
-            cx.on_window_closed(move |_cx, window_id| {
+            let closed_app = app.clone();
+            let closed_persistence = window_layout_persistence.clone();
+            let closed_runtime = services.runtime.clone();
+            cx.on_window_closed(move |cx, window_id| {
                 let mut state = closed_state.borrow_mut();
                 if state
                     .handle
                     .is_some_and(|handle| handle.window_id() == window_id)
                 {
                     state.handle = None;
+                    let layout = closed_app.read(cx).window_layout();
+                    state.layout = layout;
+                    closed_persistence.update(layout);
+                    drop(state);
+                    closed_persistence.save_latest(&closed_runtime);
                 }
             })
             .detach();
@@ -236,6 +326,8 @@ pub fn run() {
             let tray_app = app.clone();
             let tray_window_state = window_state.clone();
             let tray_icon = window_icon.clone();
+            let tray_persistence = window_layout_persistence.clone();
+            let tray_runtime = services.runtime.clone();
             cx.spawn(async move |cx| {
                 while let Ok(command) = tray_rx.recv().await {
                     match command {
@@ -261,8 +353,23 @@ pub fn run() {
                             });
                         }
                         TrayCommand::Quit => {
+                            let app = tray_app.clone();
+                            let state = tray_window_state.clone();
+                            let persistence = tray_persistence.clone();
+                            let runtime = tray_runtime.clone();
                             cx.update(|cx| {
-                                tray_app.update(cx, |app, _cx| app.prepare_for_quit());
+                                let handle_open = state.borrow().handle.is_some();
+                                let layout = if handle_open {
+                                    app.read(cx).window_layout()
+                                } else {
+                                    state.borrow().layout
+                                };
+                                if handle_open {
+                                    state.borrow_mut().layout = layout;
+                                }
+                                persistence.update(layout);
+                                persistence.save_latest(&runtime);
+                                app.update(cx, |app, _cx| app.prepare_for_quit());
                                 cx.quit();
                             });
                             break;

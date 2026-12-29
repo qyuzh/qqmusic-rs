@@ -4,6 +4,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
 use crate::session::Session;
+use crate::window_layout::WindowLayout;
 
 impl QqMusicApp {
     pub(crate) fn new(services: Arc<AppServices>, cx: &mut Context<Self>) -> Self {
@@ -66,6 +67,7 @@ impl QqMusicApp {
             audio,
             search_input: None,
             volume_slider: None,
+            window_layout: WindowLayout::default(),
             search_query: "周杰伦".into(),
             _subscriptions: Vec::new(),
             _event_task: event_task,
@@ -106,7 +108,15 @@ impl QqMusicApp {
             login_generation: Arc::new(AtomicU64::new(0)),
         }
     }
-    pub(crate) fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn bind_window(
+        &mut self,
+        window: &mut Window,
+        window_layout: WindowLayout,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_layout = window_layout;
+        self.capture_window_layout(window);
+
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索歌曲、歌手或专辑")
@@ -136,9 +146,36 @@ impl QqMusicApp {
                 }
             },
         );
+        let window_bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
+            this.capture_window_layout(window);
+        });
         self.search_input = Some(search_input);
         self.volume_slider = Some(volume_slider);
-        self._subscriptions = vec![search_subscription, volume_subscription];
+        self._subscriptions = vec![
+            search_subscription,
+            volume_subscription,
+            window_bounds_subscription,
+        ];
+    }
+
+    pub(crate) fn window_layout(&self) -> WindowLayout {
+        self.window_layout
+    }
+
+    fn capture_window_layout(&mut self, window: &Window) {
+        if window.is_fullscreen() || window.is_maximized() {
+            // Keep the last normal size while maximized/fullscreen.
+            return;
+        }
+
+        // Window bounds include Linux client-side shadow insets; persist the
+        // inner bounds so reopening the window does not grow it every launch.
+        let bounds = window.inner_window_bounds().get_bounds().size;
+        if let Some(layout) =
+            WindowLayout::from_window_size(bounds.width.as_f32(), bounds.height.as_f32())
+        {
+            self.window_layout = layout;
+        }
     }
 
     pub(super) fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {

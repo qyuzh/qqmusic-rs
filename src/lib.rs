@@ -16,3 +16,5 @@ pub mod single_instance;
 pub mod tray;
 #[cfg(feature = "desktop")]
 pub mod ui;
+#[cfg(feature = "desktop")]
+mod window_layout;

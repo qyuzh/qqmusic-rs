@@ -14,6 +14,7 @@ use crate::audio::{AudioCommand, AudioEvent, spawn_audio_service};
 use crate::lyrics::{LyricLine, parse_lrc};
 use crate::qqmusic::{PlaylistSummary, QqMusicError, QrPoll, Quality, SearchResult, Track};
 use crate::session::AccountProfile;
+use crate::window_layout::WindowLayout;
 
 mod components;
 mod controller;
@@ -36,6 +37,7 @@ pub(crate) struct QqMusicApp {
     audio: crate::audio::AudioHandle,
     search_input: Option<Entity<InputState>>,
     volume_slider: Option<Entity<SliderState>>,
+    window_layout: WindowLayout,
     search_query: String,
     _subscriptions: Vec<Subscription>,
     _event_task: Task<()>,
