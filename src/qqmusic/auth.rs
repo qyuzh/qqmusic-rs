@@ -159,8 +159,8 @@ impl MusicClient {
             "tmeAppID": "qqmusic",
             "tmeLoginType": "1",
         })));
-        let data = self
-            .call_cgi(
+        let response = self
+            .call_cgi_raw(
                 "music.login.LoginServer",
                 "Login",
                 json!({
@@ -169,113 +169,188 @@ impl MusicClient {
                 }),
                 comm,
                 false,
+                None,
             )
             .await?;
 
-        let session = session_from_login_payload(&data, 1, &self.guid)?;
+        let session = session_from_login_payload_with_cookies(
+            &response.data,
+            &response.set_cookies,
+            1,
+            &self.guid,
+        )?;
         tracing::info!("WeChat authorization exchanged for a QQ Music session");
         Ok(session)
     }
 
-    /// Refresh a WeChat web session when QQ Music returned refresh credentials.
-    /// Returns `None` when this session cannot be refreshed without another QR scan.
+    /// Refresh the QQ Music session using `refresh_token`, `refresh_key`, or
+    /// both. WeChat web QR login commonly returns `refresh_token` without
+    /// `refresh_key`, so requiring both would disable renewal unnecessarily.
     pub async fn refresh_session(
         &self,
         session: &Session,
     ) -> Result<Option<Session>, QqMusicError> {
-        let (Some(refresh_token), Some(refresh_key)) = (
-            session.refresh_token.as_deref(),
-            session.refresh_key.as_deref(),
-        ) else {
-            return Ok(None);
-        };
-        if refresh_token.is_empty() || refresh_key.is_empty() {
+        let refresh_token = session.refresh_token.as_deref().unwrap_or("");
+        let refresh_key = session.refresh_key.as_deref().unwrap_or("");
+        if !session.can_refresh() {
             return Ok(None);
         }
 
-        let comm = self.web_comm_with_session(
-            Some(session),
-            Some(json!({
-                "platform": "web",
-                "tmeAppID": "qqmusic",
-                "tmeLoginType": session.login_type.to_string(),
-            })),
-        );
-        let data = self
-            .call_cgi(
-                "music.login.LoginServer",
-                "Login",
-                json!({
-                    "openid": session.openid.clone().unwrap_or_default(),
-                    "refresh_token": refresh_token,
-                    "refresh_key": refresh_key,
-                    "access_token": session.access_token.clone().unwrap_or_default(),
-                    "str_musicid": session.musicid,
-                    "musickey": session.musickey,
-                    "unionid": session.unionid.clone().unwrap_or_default(),
-                    "loginMode": 2,
-                }),
-                comm,
-                false,
-            )
-            .await?;
+        let param = json!({
+            "openid": session.openid.clone().unwrap_or_default(),
+            "refresh_token": refresh_token,
+            "refresh_key": refresh_key,
+            "access_token": session.access_token.clone().unwrap_or_default(),
+            "str_musicid": session.musicid,
+            "musickey": session.musickey,
+            "unionid": session.unionid.clone().unwrap_or_default(),
+            "loginMode": 2,
+        });
+        let cookie = session.cookie_header();
+        let profiles = [
+            (
+                "web",
+                self.web_comm_with_session(
+                    Some(session),
+                    Some(json!({
+                        "platform": "web",
+                        "tmeAppID": "qqmusic",
+                        "tmeLoginType": session.login_type.to_string(),
+                    })),
+                ),
+            ),
+            ("android", self.mobile_auth_comm_with_session(Some(session))),
+        ];
 
-        let mut next = session_from_login_payload(&data, session.login_type, &session.guid)?;
-        if next.musicid != session.musicid {
-            return Err(QqMusicError::InvalidResponse(
-                "refresh returned a different account".into(),
-            ));
+        let mut last_error = None;
+        for (profile, comm) in profiles {
+            let response = match self
+                .call_cgi_raw(
+                    "music.login.LoginServer",
+                    "Login",
+                    param.clone(),
+                    comm,
+                    true,
+                    Some(cookie.clone()),
+                )
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!(profile, error = %error, "QQ Music refresh attempt failed");
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+
+            let payload_keys = find_object_with_keys(&response.data, &["musickey"])
+                .or_else(|| find_object_with_keys(&response.data, &["musicid"]))
+                .and_then(|value| value.as_object())
+                .map(|object| object.keys().cloned().collect::<Vec<_>>());
+            tracing::debug!(
+                profile,
+                ?payload_keys,
+                cookie_count = response.set_cookies.len(),
+                "QQ Music refresh response received"
+            );
+            let mut next = match session_from_login_payload_with_cookies(
+                &response.data,
+                &response.set_cookies,
+                session.login_type,
+                &session.guid,
+            ) {
+                Ok(next) => next,
+                Err(error) => {
+                    tracing::warn!(profile, error = %error, "QQ Music refresh payload was incomplete");
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+
+            if next.musicid != session.musicid {
+                last_error = Some(QqMusicError::InvalidResponse(
+                    "refresh returned a different account".into(),
+                ));
+                continue;
+            }
+            if next.openid.is_none() {
+                next.openid = session.openid.clone();
+            }
+            if next.unionid.is_none() {
+                next.unionid = session.unionid.clone();
+            }
+            if next.refresh_token.is_none() {
+                next.refresh_token = session.refresh_token.clone();
+            }
+            if next.refresh_key.is_none() {
+                next.refresh_key = session.refresh_key.clone();
+            }
+            if next.access_token.is_none() {
+                next.access_token = session.access_token.clone();
+            }
+            if next.encrypt_uin.is_none() {
+                next.encrypt_uin = session.encrypt_uin.clone();
+            }
+            if next.nickname.is_empty() {
+                next.nickname = session.nickname.clone();
+            }
+            if next.avatar_url.is_empty() {
+                next.avatar_url = session.avatar_url.clone();
+            }
+            tracing::info!(profile, "QQ Music session refreshed");
+            return Ok(Some(next));
         }
-        if next.openid.is_none() {
-            next.openid = session.openid.clone();
+
+        if let Some(error) = last_error {
+            Err(error)
+        } else {
+            Ok(None)
         }
-        if next.unionid.is_none() {
-            next.unionid = session.unionid.clone();
-        }
-        if next.refresh_token.is_none() {
-            next.refresh_token = session.refresh_token.clone();
-        }
-        if next.refresh_key.is_none() {
-            next.refresh_key = session.refresh_key.clone();
-        }
-        if next.access_token.is_none() {
-            next.access_token = session.access_token.clone();
-        }
-        if next.nickname.is_empty() {
-            next.nickname = session.nickname.clone();
-        }
-        if next.avatar_url.is_empty() {
-            next.avatar_url = session.avatar_url.clone();
-        }
-        Ok(Some(next))
     }
 }
 
+#[cfg(test)]
 pub(super) fn session_from_login_payload(
     data: &Value,
     login_type: u8,
     guid: &str,
 ) -> Result<Session, QqMusicError> {
-    let object = find_object_with_keys(data, &["musickey"])
-        .or_else(|| data.get("data").filter(|value| value.is_object()))
-        .ok_or_else(|| QqMusicError::InvalidResponse("login payload has no musickey".into()))?;
+    session_from_login_payload_with_cookies(data, &[], login_type, guid)
+}
 
-    let musickey = text_field(object, &["musickey", "qm_keyst", "qqmusic_key"])
+pub(super) fn session_from_login_payload_with_cookies(
+    data: &Value,
+    set_cookies: &[String],
+    login_type: u8,
+    guid: &str,
+) -> Result<Session, QqMusicError> {
+    let cookies = parse_set_cookie_pairs(set_cookies);
+    let object = find_object_with_keys(data, &["musickey"])
+        .or_else(|| find_object_with_keys(data, &["refresh_token"]))
+        .or_else(|| data.get("data").filter(|value| value.is_object()))
+        .unwrap_or(data);
+
+    let musickey = text_field_or_cookie(object, &cookies, &["musickey", "qm_keyst", "qqmusic_key"])
         .filter(|value| !value.is_empty())
         .ok_or_else(|| QqMusicError::InvalidResponse("login payload has no musickey".into()))?;
-    let musicid = text_field(
+    let musicid = text_field_or_cookie(
         object,
-        &["str_musicid", "strMusicid", "musicid", "uin", "qq"],
+        &cookies,
+        &[
+            "str_musicid",
+            "strMusicid",
+            "musicid",
+            "uin",
+            "qq",
+            "qqmusic_uin",
+        ],
     )
     .filter(|value| !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()))
     .ok_or_else(|| QqMusicError::InvalidResponse("login payload has no musicid".into()))?;
 
-    let key_expires_in = object
-        .get("keyExpiresIn")
-        .and_then(value_to_u64)
-        .or_else(|| object.get("expiration").and_then(value_to_u64));
-    let created_at = object.get("musickeyCreateTime").and_then(value_to_u64);
-    let expired_at = object.get("expired_at").and_then(value_to_u64);
+    let key_expires_in = value_field_or_cookie(object, &cookies, &["keyExpiresIn", "expiration"]);
+    let created_at = value_field_or_cookie(object, &cookies, &["musickeyCreateTime"]);
+    let expired_at = value_field_or_cookie(object, &cookies, &["expired_at", "expires_at"]);
     let expires_at_ms = expired_at
         .map(|value| {
             if value > 1_000_000_000_000 {
@@ -298,17 +373,76 @@ pub(super) fn session_from_login_payload(
         musickey,
         login_type,
         guid: guid.to_string(),
-        nickname: text_field(object, &["nick", "nickname", "name"]).unwrap_or_default(),
-        avatar_url: text_field(object, &["logo", "headurl", "avatar_url", "avatar"])
+        nickname: text_field_or_cookie(object, &cookies, &["nick", "nickname", "name"])
             .unwrap_or_default(),
-        openid: non_empty_text(object, &["openid"]),
-        unionid: non_empty_text(object, &["unionid"]),
-        refresh_token: non_empty_text(object, &["refresh_token"]),
-        refresh_key: non_empty_text(object, &["refresh_key"]),
-        access_token: non_empty_text(object, &["access_token"]),
-        encrypt_uin: non_empty_text(object, &["encryptUin", "euin"]),
+        avatar_url: text_field_or_cookie(
+            object,
+            &cookies,
+            &["logo", "headurl", "avatar_url", "avatar"],
+        )
+        .unwrap_or_default(),
+        openid: non_empty_text_or_cookie(object, &cookies, &["openid"]),
+        unionid: non_empty_text_or_cookie(object, &cookies, &["unionid"]),
+        refresh_token: non_empty_text_or_cookie(object, &cookies, &["refresh_token"]),
+        refresh_key: non_empty_text_or_cookie(object, &cookies, &["refresh_key"]),
+        access_token: non_empty_text_or_cookie(object, &cookies, &["access_token"]),
+        encrypt_uin: non_empty_text_or_cookie(object, &cookies, &["encryptUin", "euin"]),
         expires_at_ms,
     })
+}
+
+fn parse_set_cookie_pairs(set_cookies: &[String]) -> std::collections::HashMap<String, String> {
+    let mut cookies = std::collections::HashMap::new();
+    for header in set_cookies {
+        let first = header.split(';').next().unwrap_or("").trim();
+        if let Some((name, value)) = first.split_once('=') {
+            let name = name.trim();
+            if !name.is_empty() {
+                cookies.insert(name.to_string(), value.trim().to_string());
+            }
+        }
+    }
+    cookies
+}
+
+fn text_field_or_cookie(
+    value: &Value,
+    cookies: &std::collections::HashMap<String, String>,
+    keys: &[&str],
+) -> Option<String> {
+    text_field(value, keys)
+        .or_else(|| keys.iter().find_map(|key| cookies.get(*key).cloned()))
+        .filter(|text| !text.is_empty())
+}
+
+fn value_field_or_cookie(
+    value: &Value,
+    cookies: &std::collections::HashMap<String, String>,
+    keys: &[&str],
+) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| {
+            value
+                .get(*key)
+                .and_then(value_to_u64)
+                .filter(|value| *value > 0)
+        })
+        .or_else(|| {
+            keys.iter().find_map(|key| {
+                cookies
+                    .get(*key)
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .filter(|value| *value > 0)
+            })
+        })
+}
+
+fn non_empty_text_or_cookie(
+    value: &Value,
+    cookies: &std::collections::HashMap<String, String>,
+    keys: &[&str],
+) -> Option<String> {
+    text_field_or_cookie(value, cookies, keys).filter(|text| !text.trim().is_empty())
 }
 
 fn text_field(value: &Value, keys: &[&str]) -> Option<String> {
@@ -325,10 +459,6 @@ fn text_field(value: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
-}
-
-fn non_empty_text(value: &Value, keys: &[&str]) -> Option<String> {
-    text_field(value, keys).filter(|text| !text.trim().is_empty())
 }
 
 fn value_to_u64(value: &Value) -> Option<u64> {
@@ -397,6 +527,43 @@ mod tests {
             ),
             Some("XYZ_123456789".into())
         );
+    }
+
+    #[test]
+    fn builds_session_from_cookies_when_body_omits_credentials() {
+        let payload = json!({
+            "str_musicid": "12345678901234567890",
+            "expired_at": 0,
+            "keyExpiresIn": 7200,
+        });
+        let cookies = vec![
+            "qm_keyst=W_X_cookie_key; Path=/; Domain=.qq.com".to_string(),
+            "refresh_token=rotated-refresh; Path=/".to_string(),
+            "openid=openid-cookie; Path=/".to_string(),
+        ];
+        let session =
+            session_from_login_payload_with_cookies(&payload, &cookies, 1, "guid").unwrap();
+        assert_eq!(session.musickey, "W_X_cookie_key");
+        assert_eq!(session.musicid, "12345678901234567890");
+        assert_eq!(session.refresh_token.as_deref(), Some("rotated-refresh"));
+        assert_eq!(session.openid.as_deref(), Some("openid-cookie"));
+        let expires = session.expires_at_ms.unwrap();
+        assert!(expires > now_millis() + 7_000_000);
+        assert!(expires < now_millis() + 7_300_000);
+    }
+
+    #[test]
+    fn zero_expired_at_does_not_override_positive_ttl() {
+        let payload = json!({
+            "musicid": "42",
+            "musickey": "W_X_key",
+            "expired_at": 0,
+            "musickeyCreateTime": 1_000,
+            "keyExpiresIn": 7200,
+            "refresh_token": "rt",
+        });
+        let session = session_from_login_payload(&payload, 1, "guid").unwrap();
+        assert_eq!(session.expires_at_ms, Some((1_000 + 7_200) * 1_000));
     }
 
     #[test]

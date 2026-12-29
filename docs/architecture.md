@@ -122,11 +122,13 @@ pub trait MusicProvider: Send + Sync {
   → GPUI repaint
 ```
 
-登录额外使用 `AtomicU64` generation：
+登录/会话续期使用 `AtomicU64` generation：
 
 - 重新生成二维码或关闭登录浮层时递增 generation。
 - 旧轮询任务完成后不能覆盖新会话。
 - 二维码路径按 generation 隔离，避免图片缓存串台。
+- 后台 session keeper 每 5 分钟检查会话；距 `musickey` 到期不足 1 小时时调用 refresh，失败后退避 30 分钟重试。
+- 续期结果会重新写入 `SessionStore`，包括服务端轮换后的 `refresh_token` 与新的 `expires_at_ms`。
 
 ## 构建与测试矩阵
 

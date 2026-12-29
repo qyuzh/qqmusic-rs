@@ -5,6 +5,7 @@ use crate::gpui::{
     WindowOptions, px, size,
 };
 use crate::qqmusic::{MusicClient, Quality};
+use crate::session::SessionStore;
 use crate::ui::{QqMusicApp, configure_theme};
 use tokio::runtime::Runtime;
 
@@ -63,6 +64,25 @@ fn run_smoke_test() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn refresh_saved_session() -> anyhow::Result<()> {
+    let store = SessionStore::default_location()?;
+    let Some(session) = store.load()? else {
+        println!("no_saved_session");
+        return Ok(());
+    };
+    let client = MusicClient::new(Some(session.clone()))?;
+    let runtime = Runtime::new()?;
+    match runtime.block_on(client.refresh_session(&session))? {
+        Some(next) => {
+            client.set_session(Some(next.clone()));
+            store.save(&next)?;
+            println!("session_refreshed expires_at_ms={:?}", next.expires_at_ms);
+        }
+        None => println!("session_not_refreshable"),
+    }
+    Ok(())
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -70,6 +90,14 @@ pub fn run() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
+
+    if std::env::args().any(|argument| argument == "--refresh-session") {
+        if let Err(error) = refresh_saved_session() {
+            eprintln!("session refresh failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if std::env::args().any(|argument| argument == "--smoke-test") {
         if let Err(error) = run_smoke_test() {

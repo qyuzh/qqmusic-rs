@@ -42,6 +42,16 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn can_refresh(&self) -> bool {
+        self.refresh_token
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .refresh_key
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+    }
+
     pub fn is_expiring_within(&self, seconds: u64) -> bool {
         let Some(expires_at_ms) = self.expires_at_ms else {
             return false;
@@ -194,6 +204,15 @@ mod tests {
             let mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn refresh_token_alone_is_enough_to_refresh() {
+        let mut session = sample_session();
+        session.refresh_key = None;
+        assert!(session.can_refresh());
+        session.refresh_token = None;
+        assert!(!session.can_refresh());
     }
 
     #[test]

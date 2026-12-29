@@ -3,6 +3,9 @@ use crate::gpui::{Context, Window};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
+use crate::qqmusic::MusicClient;
+use crate::session::SessionStore;
+
 impl QqMusicApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = Arc::new(
@@ -86,6 +89,7 @@ impl QqMusicApp {
             runtime.spawn(async move {
                 let mut active_session = Some(session);
                 if let Some(session) = active_session.as_ref()
+                    && session.can_refresh()
                     && session.is_expiring_within(3600)
                     && let Ok(Some(refreshed)) = client.refresh_session(session).await
                 {
@@ -103,6 +107,13 @@ impl QqMusicApp {
                     })
                     .await;
             });
+        }
+
+        {
+            let client = client.clone();
+            let store = session_store.clone();
+            let tx = events_tx.clone();
+            runtime.spawn(run_session_keeper(client, store, tx));
         }
 
         // Populate the first screen with a small public search so the app is
@@ -208,9 +219,20 @@ impl QqMusicApp {
                     }
                     Err(error) => {
                         self.is_playing = false;
+                        let needs_login = error.needs_login;
                         self.error_message = Some(error.message);
-                        if error.needs_login && !self.login_visible {
-                            self.open_wechat_login(cx);
+                        if needs_login {
+                            if self
+                                .client
+                                .session()
+                                .is_some_and(|session| session.can_refresh())
+                            {
+                                self.trigger_session_refresh();
+                                self.error_message =
+                                    Some("登录凭证已过期，正在自动续期，请稍后重试。".into());
+                            } else if !self.login_visible {
+                                self.open_wechat_login(cx);
+                            }
                         }
                     }
                 }
@@ -337,6 +359,35 @@ impl QqMusicApp {
             AppEvent::CoverCached { url, path } => {
                 if let Some(path) = path {
                     self.cover_paths.insert(url, path);
+                }
+            }
+            AppEvent::SessionRefreshed { session } => {
+                if let Some(current) = self.client.session()
+                    && current.musicid != session.musicid
+                {
+                    return;
+                }
+                self.client.set_session(Some(session.clone()));
+                let _ = self.session_store.save(&session);
+                if let Some(account) = self.account.as_mut() {
+                    if !session.nickname.is_empty() {
+                        account.nickname = session.nickname.clone();
+                    }
+                    if !session.avatar_url.is_empty() {
+                        account.avatar_url = session.avatar_url.clone();
+                    }
+                }
+                self.error_message = None;
+                tracing::info!("QQ Music session renewed automatically");
+            }
+            AppEvent::SessionRefreshFailed { error } => {
+                let UiError {
+                    message,
+                    needs_login,
+                } = error;
+                self.error_message = Some(message);
+                if needs_login && !self.login_visible {
+                    self.open_wechat_login(cx);
                 }
             }
             AppEvent::Audio(event) => match event {
@@ -588,6 +639,50 @@ impl QqMusicApp {
             let _ = tx.send(AppEvent::LyricsLoaded { mid, result }).await;
         });
     }
+    pub(super) fn trigger_session_refresh(&self) {
+        let Some(session) = self.client.session() else {
+            return;
+        };
+        if !session.can_refresh() {
+            return;
+        }
+        let client = self.client.clone();
+        let store = self.session_store.clone();
+        let tx = self.events_tx.clone();
+        self.runtime.spawn(async move {
+            match client.refresh_session(&session).await {
+                Ok(Some(next)) => {
+                    let still_same = client.session().is_some_and(|current| {
+                        current.musicid == session.musicid && current.musickey == session.musickey
+                    });
+                    if !still_same {
+                        return;
+                    }
+                    client.set_session(Some(next.clone()));
+                    let _ = store.save(&next);
+                    let _ = tx.send(AppEvent::SessionRefreshed { session: next }).await;
+                }
+                Ok(None) => {
+                    let _ = tx
+                        .send(AppEvent::SessionRefreshFailed {
+                            error: UiError {
+                                message: "当前会话没有可用的刷新凭证，请重新扫码登录。".into(),
+                                needs_login: true,
+                            },
+                        })
+                        .await;
+                }
+                Err(error) => {
+                    let _ = tx
+                        .send(AppEvent::SessionRefreshFailed {
+                            error: UiError::from(error),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
     pub(super) fn load_account_data(&self) {
         let client = self.client.clone();
         let tx = self.events_tx.clone();
@@ -802,5 +897,63 @@ impl QqMusicApp {
                 }
             }
         });
+    }
+}
+
+async fn run_session_keeper(
+    client: MusicClient,
+    store: SessionStore,
+    events_tx: async_channel::Sender<AppEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(300));
+    let mut retry_after = tokio::time::Instant::now();
+    let mut last_checked = tokio::time::Instant::now();
+
+    loop {
+        interval.tick().await;
+        let now = tokio::time::Instant::now();
+        if now < retry_after {
+            continue;
+        }
+        let Some(session) = client.session() else {
+            last_checked = now;
+            continue;
+        };
+        if !session.can_refresh() {
+            continue;
+        }
+        let due = match session.expires_at_ms {
+            Some(_) => session.is_expiring_within(3600),
+            None => last_checked.elapsed() >= Duration::from_secs(6 * 60 * 60),
+        };
+        if !due {
+            continue;
+        }
+
+        last_checked = now;
+        match client.refresh_session(&session).await {
+            Ok(Some(next)) => {
+                let still_same = client.session().is_some_and(|current| {
+                    current.musicid == session.musicid && current.musickey == session.musickey
+                });
+                if !still_same {
+                    continue;
+                }
+                client.set_session(Some(next.clone()));
+                if let Err(error) = store.save(&next) {
+                    tracing::warn!(error = %error, "failed to persist refreshed QQ Music session");
+                }
+                let _ = events_tx
+                    .send(AppEvent::SessionRefreshed { session: next })
+                    .await;
+            }
+            Ok(None) => {
+                retry_after = now + Duration::from_secs(6 * 60 * 60);
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "automatic QQ Music session refresh failed");
+                retry_after = now + Duration::from_secs(30 * 60);
+            }
+        }
     }
 }

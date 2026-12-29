@@ -22,6 +22,10 @@
   - 带 `last=404` 游标的微信长轮询状态机；
   - 一次性 `code` 换取 `musickey` 会话；
   - 会话持久化与基于 `refresh_token` / `refresh_key` 的续期入口；
+  - 支持 `refresh_token` 单独续期（微信网页扫码通常没有 `refresh_key`）；
+  - 运行中每 5 分钟检查一次，在到期前 1 小时自动续期并保存服务端轮换的新凭证；
+  - 续期同时尝试 Web 与 Android comm 线路；
+  - 当前实测：首次扫码 `musickey` 为 2 小时，自动刷新后新的 `musickey` 有效期为 72 小时；
   - 关闭客户端后再次启动会自动读取会话，不需要重复扫码。
 - **个人音乐库**：登录后加载昵称、头像信息和账号歌单，点击歌单拉取曲目并加入队列。
 
@@ -175,6 +179,9 @@ cargo run -- --smoke-test
 
 # 启动后立即打开微信扫码登录浮层，便于调试验证
 cargo run -- --open-login
+
+# 只执行一次会话续期并保存结果（不输出 token）
+cargo run -- --refresh-session
 
 # 输出二维码状态码（只记录状态码，不记录 uuid/code/token）
 RUST_LOG=qqmusic_rs=debug cargo run -- --open-login

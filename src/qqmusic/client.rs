@@ -22,6 +22,11 @@ pub struct MusicClient {
     pub(super) guid: String,
 }
 
+pub(super) struct CgiResponse {
+    pub(super) data: Value,
+    pub(super) set_cookies: Vec<String>,
+}
+
 impl MusicClient {
     pub fn new(session: Option<Session>) -> Result<Self, QqMusicError> {
         let guid = session
@@ -97,9 +102,11 @@ impl MusicClient {
     }
 
     pub(super) fn mobile_auth_comm(&self) -> Value {
-        let session = self.session();
+        self.mobile_auth_comm_with_session(self.session().as_ref())
+    }
+
+    pub(super) fn mobile_auth_comm_with_session(&self, session: Option<&Session>) -> Value {
         let uin = session
-            .as_ref()
             .map(|session| session.musicid.clone())
             .unwrap_or_else(|| "0".into());
         let mut comm = Map::new();
@@ -110,8 +117,8 @@ impl MusicClient {
         comm.insert("tmeAppID".into(), json!("qqmusic"));
         comm.insert("uin".into(), Value::String(uin));
         if let Some(session) = session {
-            comm.insert("qq".into(), Value::String(session.musicid));
-            comm.insert("authst".into(), Value::String(session.musickey));
+            comm.insert("qq".into(), Value::String(session.musicid.clone()));
+            comm.insert("authst".into(), Value::String(session.musickey.clone()));
             comm.insert("tmeLoginType".into(), json!(session.login_type));
         }
         Value::Object(comm)
@@ -174,6 +181,21 @@ impl MusicClient {
         comm: Value,
         include_cookie: bool,
     ) -> Result<Value, QqMusicError> {
+        Ok(self
+            .call_cgi_raw(module, method, param, comm, include_cookie, None)
+            .await?
+            .data)
+    }
+
+    pub(super) async fn call_cgi_raw(
+        &self,
+        module: &str,
+        method: &str,
+        param: Value,
+        comm: Value,
+        include_cookie: bool,
+        cookie_override: Option<String>,
+    ) -> Result<CgiResponse, QqMusicError> {
         let payload = json!({
             "comm": comm,
             "req_0": {
@@ -190,12 +212,20 @@ impl MusicClient {
             .header(REFERER, MUSIC_REFERER)
             .header("Origin", MUSIC_REFERER)
             .json(&payload);
-        if include_cookie && let Some(cookie) = self.cookie_header() {
+        let cookie =
+            cookie_override.or_else(|| include_cookie.then(|| self.cookie_header()).flatten());
+        if let Some(cookie) = cookie {
             request = request.header(COOKIE, cookie);
         }
 
         let response = request.send().await?;
         let status = response.status();
+        let set_cookies = response
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_string))
+            .collect::<Vec<_>>();
         let text = response.text().await?;
         if !status.is_success() {
             return Err(QqMusicError::InvalidResponse(format!(
@@ -253,10 +283,7 @@ impl MusicClient {
             });
         }
 
-        if data.is_null() {
-            Ok(req.clone())
-        } else {
-            Ok(data)
-        }
+        let data = if data.is_null() { req.clone() } else { data };
+        Ok(CgiResponse { data, set_cookies })
     }
 }

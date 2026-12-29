@@ -115,5 +115,11 @@ pub(super) enum AppEvent {
         url: String,
         path: Option<PathBuf>,
     },
+    SessionRefreshed {
+        session: Session,
+    },
+    SessionRefreshFailed {
+        error: UiError,
+    },
     Audio(AudioEvent),
 }
