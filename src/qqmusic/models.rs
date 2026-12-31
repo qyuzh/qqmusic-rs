@@ -37,10 +37,6 @@ impl Quality {
         }
     }
 
-    pub(crate) fn cache_filename(self, track_mid: &str) -> String {
-        format!("{track_mid}-{}.{}", self.cache_key(), self.extension())
-    }
-
     pub(crate) fn prefix(self) -> &'static str {
         match self {
             Self::Standard => "M500",

@@ -31,7 +31,7 @@ impl QqMusicApp {
         tab: RightPanelTab,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let active = self.right_panel_open && self.right_panel_tab == tab;
+        let active = self.window.right_panel_open && self.window.right_panel_tab == tab;
         div()
             .id(format!("player-panel-{label}"))
             .px_3()
@@ -49,16 +49,17 @@ impl QqMusicApp {
             .into_any_element()
     }
     fn sync_playback_slider(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(slider) = self.playback_slider.as_ref() else {
+        let Some(slider) = self.window.playback_slider.as_ref() else {
             return;
         };
-        let max = playback_slider_max_seconds(self.duration_ms);
-        let value = playback_slider_value_seconds(self.position_ms, self.duration_ms);
+        let max = playback_slider_max_seconds(self.playback.duration_ms);
+        let value =
+            playback_slider_value_seconds(self.playback.position_ms, self.playback.duration_ms);
         slider.update(cx, |slider, cx| {
             if (slider.max_value() - max).abs() > 0.001 {
                 slider.set_max(max, window, cx);
             }
-            if !self.seeking_progress && (slider.value().end() - value).abs() > 0.01 {
+            if !self.playback.seeking_progress && (slider.value().end() - value).abs() > 0.01 {
                 slider.set_value(value, window, cx);
             }
         });
@@ -70,12 +71,12 @@ impl QqMusicApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.sync_playback_slider(window, cx);
-        let (title, cover) = if let Some(track) = self.current_track.as_ref() {
+        let (title, cover) = if let Some(track) = self.playback.current_track.as_ref() {
             (track.title.clone(), track.resolved_cover_url())
         } else {
             ("还没有播放歌曲".into(), String::new())
         };
-        let metadata = if let Some(track) = self.current_track.as_ref() {
+        let metadata = if let Some(track) = self.playback.current_track.as_ref() {
             self.render_track_metadata(track, &format!("player-{}", track.mid), cx)
         } else {
             div()
@@ -120,7 +121,7 @@ impl QqMusicApp {
                                     .child(title),
                             )
                             .child(metadata)
-                            .when(self.current_track.is_some(), |this| {
+                            .when(self.playback.current_track.is_some(), |this| {
                                 this.child(
                                     div()
                                         .mt_1()
@@ -132,20 +133,20 @@ impl QqMusicApp {
                                                 .px_2()
                                                 .py_0p5()
                                                 .rounded_full()
-                                                .bg(if self.is_preview {
+                                                .bg(if self.playback.is_preview {
                                                     rgba(0x6b4b17cc)
                                                 } else {
                                                     ACCENT_DARK
                                                 })
                                                 .text_xs()
-                                                .text_color(if self.is_preview {
+                                                .text_color(if self.playback.is_preview {
                                                     WARN
                                                 } else {
                                                     ACCENT
                                                 })
-                                                .child(self.quality.label()),
+                                                .child(self.playback.quality.label()),
                                         )
-                                        .when(self.playing_from_cache, |this| {
+                                        .when(self.playback.playing_from_cache, |this| {
                                             this.child(
                                                 div()
                                                     .px_2()
@@ -190,7 +191,7 @@ impl QqMusicApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cycle_playback_mode(cx);
                                     }))
-                                    .child(self.playback_mode.label()),
+                                    .child(self.playback.queue.mode().label()),
                             )
                             .child(
                                 div()
@@ -221,7 +222,11 @@ impl QqMusicApp {
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_playback(cx)),
                                     )
-                                    .child(if self.is_playing { "⏸" } else { "▶" }),
+                                    .child(if self.playback.is_playing {
+                                        "⏸"
+                                    } else {
+                                        "▶"
+                                    }),
                             )
                             .child(
                                 div()
@@ -248,20 +253,21 @@ impl QqMusicApp {
                                     .w(px(38.))
                                     .text_xs()
                                     .text_color(FAINT)
-                                    .child(format_duration(self.position_ms / 1000)),
+                                    .child(format_duration(self.playback.position_ms / 1000)),
                             )
                             .child(
                                 div().flex_1().child(
                                     Slider::new(
-                                        self.playback_slider
+                                        self.window
+                                            .playback_slider
                                             .as_ref()
                                             .expect("playback slider is bound to a window"),
                                     )
                                     .accessibility_label("播放进度")
                                     .disabled(
-                                        self.current_track.is_none()
-                                            || self.duration_ms == 0
-                                            || self.loading_mid.is_some(),
+                                        self.playback.current_track.is_none()
+                                            || self.playback.duration_ms == 0
+                                            || self.playback.loading_mid.is_some(),
                                     )
                                     .w_full(),
                                 ),
@@ -271,7 +277,7 @@ impl QqMusicApp {
                                     .w(px(38.))
                                     .text_xs()
                                     .text_color(FAINT)
-                                    .child(format_duration(self.duration_ms / 1000)),
+                                    .child(format_duration(self.playback.duration_ms / 1000)),
                             ),
                     ),
             )
@@ -295,13 +301,21 @@ impl QqMusicApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(if self.volume <= 0.01 { WARN } else { MUTED })
+                                    .text_color(if self.playback.volume <= 0.01 {
+                                        WARN
+                                    } else {
+                                        MUTED
+                                    })
                                     .cursor_pointer()
                                     .hover(|style| style.bg(CARD).text_color(TEXT))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_mute(window, cx);
                                     }))
-                                    .child(if self.volume <= 0.01 { "🔇" } else { "🔊" }),
+                                    .child(if self.playback.volume <= 0.01 {
+                                        "🔇"
+                                    } else {
+                                        "🔊"
+                                    }),
                             )
                             .child(
                                 div()
@@ -322,7 +336,8 @@ impl QqMusicApp {
                             .child(
                                 div().w(px(82.)).child(
                                     Slider::new(
-                                        self.volume_slider
+                                        self.window
+                                            .volume_slider
                                             .as_ref()
                                             .expect("volume slider is bound to a window"),
                                     )
@@ -350,7 +365,7 @@ impl QqMusicApp {
                                     .w(px(36.))
                                     .text_xs()
                                     .text_color(MUTED)
-                                    .child(format!("{:.0}%", self.volume * 100.0)),
+                                    .child(format!("{:.0}%", self.playback.volume * 100.0)),
                             ),
                     )
                     .child(
@@ -364,12 +379,12 @@ impl QqMusicApp {
                                 cx,
                             ))
                             .child(self.player_panel_button(
-                                format!("队列 {}", self.queue.len()),
+                                format!("队列 {}", self.playback.queue.len()),
                                 RightPanelTab::Queue,
                                 cx,
                             )),
                     )
-                    .when_some(self.audio_unavailable.clone(), |this, error| {
+                    .when_some(self.playback.audio_unavailable.clone(), |this, error| {
                         this.child(
                             div()
                                 .text_xs()

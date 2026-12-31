@@ -1,12 +1,18 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, LazyLock};
 
 use image::GenericImageView as _;
 use ksni::{Icon, MenuItem, Tray, TrayMethods, menu::StandardItem};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum TrayCommand {
-    ShowWindow,
+    ShowWindow {
+        /// Optional one-shot acknowledgement sent after the UI has shown and
+        /// activated the main window. Single-instance wake requests use this
+        /// to avoid reporting success before the window actually exists.
+        acknowledged: Option<SyncSender<()>>,
+    },
     TogglePlayback,
     PreviousTrack,
     NextTrack,
@@ -58,7 +64,9 @@ impl Tray for QqMusicTray {
         vec![
             StandardItem {
                 label: "显示主窗口".into(),
-                activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::ShowWindow)),
+                activate: Box::new(|tray: &mut Self, _| {
+                    tray.send(TrayCommand::ShowWindow { acknowledged: None })
+                }),
                 ..Default::default()
             }
             .into(),

@@ -4,7 +4,6 @@
 //! their existing owners.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::runtime::Runtime;
 
+use crate::persistence::{PersistenceError, read_json, write_json_atomic};
 use crate::qqmusic::Track;
 
 pub(crate) const RECENT_TRACK_LIMIT: usize = 50;
@@ -62,6 +62,16 @@ pub(crate) enum UserHistoryStoreError {
     NoConfigDirectory,
 }
 
+impl From<PersistenceError> for UserHistoryStoreError {
+    fn from(error: PersistenceError) -> Self {
+        match error {
+            PersistenceError::Io(error) => Self::Io(error),
+            PersistenceError::Json(error) => Self::Json(error),
+            PersistenceError::NoParentDirectory => Self::NoConfigDirectory,
+        }
+    }
+}
+
 /// Reads and atomically replaces `history.json`.
 #[derive(Debug, Clone)]
 pub(crate) struct UserHistoryStore {
@@ -79,37 +89,11 @@ impl UserHistoryStore {
     }
 
     pub(crate) fn load(&self) -> Result<Option<UserHistory>, UserHistoryStoreError> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&self.path)?;
-        let history: UserHistory = serde_json::from_slice(&bytes)?;
-        Ok(Some(history.normalized()))
+        Ok(read_json::<UserHistory>(&self.path)?.map(UserHistory::normalized))
     }
 
     pub(crate) fn save(&self, history: &UserHistory) -> Result<(), UserHistoryStoreError> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or(UserHistoryStoreError::NoConfigDirectory)?;
-        fs::create_dir_all(parent)?;
-
-        let bytes = serde_json::to_vec_pretty(&history.clone().normalized())?;
-        let temp_path = self.path.with_extension("json.tmp");
-        fs::write(&temp_path, bytes)?;
-
-        match fs::rename(&temp_path, &self.path) {
-            Ok(()) => {}
-            Err(first_error) => {
-                // Windows refuses to replace an existing destination with rename.
-                if self.path.exists() {
-                    fs::remove_file(&self.path)?;
-                    fs::rename(&temp_path, &self.path)?;
-                } else {
-                    return Err(first_error.into());
-                }
-            }
-        }
+        write_json_atomic(&self.path, &history.clone().normalized())?;
         Ok(())
     }
 }
@@ -221,7 +205,7 @@ mod tests {
     fn partial_history_file_uses_empty_defaults() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("history.json");
-        fs::write(&path, b"{}").unwrap();
+        std::fs::write(&path, b"{}").unwrap();
         assert_eq!(
             UserHistoryStore::new(path).load().unwrap(),
             Some(UserHistory::default())

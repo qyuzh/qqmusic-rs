@@ -1,43 +1,14 @@
-use std::future::Future;
-
 use serde_json::{Value, json};
 
+use super::{playlist_songlist, playlist_tracks_from_value};
 use crate::qqmusic::client::MusicClient;
 use crate::qqmusic::error::QqMusicError;
 use crate::qqmusic::models::{PlaylistSummary, Track};
-use crate::qqmusic::parsing::{
-    first_string, normalize_playlist_track, value_to_string, value_to_u32, value_to_usize,
-};
-use crate::session::AccountProfile;
+use crate::qqmusic::parsing::{first_string, value_to_string, value_to_u32, value_to_usize};
+
+const PLAYLIST_PAGE_SIZE: usize = 1000;
 
 impl MusicClient {
-    pub async fn fetch_user_profile(&self) -> Result<AccountProfile, QqMusicError> {
-        let session = self.session().ok_or(QqMusicError::AuthRequired)?;
-        let data = self
-            .call_cgi(
-                "music.UserInfo.userInfoServer",
-                "GetLoginUserInfo",
-                json!({}),
-                self.web_comm(None),
-                true,
-            )
-            .await?;
-        let info = data.get("info").cloned().unwrap_or_else(|| data.clone());
-        let nickname = first_string(&info, &["nick", "nickname", "name"])
-            .unwrap_or_else(|| session.nickname.clone());
-        let avatar_url = first_string(&info, &["headurl", "logo", "avatarUrl", "avatar"])
-            .unwrap_or_else(|| session.avatar_url.clone());
-        Ok(AccountProfile {
-            musicid: session.musicid,
-            nickname: if nickname.is_empty() {
-                "QQ 音乐用户".into()
-            } else {
-                nickname
-            },
-            avatar_url,
-        })
-    }
-
     pub async fn user_playlists(&self) -> Result<Vec<PlaylistSummary>, QqMusicError> {
         let session = self.session().ok_or(QqMusicError::AuthRequired)?;
         let data = self
@@ -83,32 +54,6 @@ impl MusicClient {
                     owned,
                 })
             })
-            .collect())
-    }
-
-    /// Fetch the logged-in user's daily recommended songs (normally 30 tracks).
-    pub async fn daily_recommendations(&self) -> Result<Vec<Track>, QqMusicError> {
-        if self.session().is_none() {
-            return Err(QqMusicError::AuthRequired);
-        }
-        let data = self
-            .call_cgi(
-                "music.srfDissInfo.aiDissInfo",
-                "uniform_get_Dissinfo",
-                json!({
-                    "dirid": DAILY_RECOMMEND_DIRID,
-                    "optype": 3,
-                    "tag": 1,
-                    "userinfo": 0,
-                    "pic_dpi": 300,
-                }),
-                self.web_comm(None),
-                true,
-            )
-            .await?;
-        Ok(playlist_tracks_from_value(&data)
-            .into_iter()
-            .take(DAILY_RECOMMENDATION_LIMIT)
             .collect())
     }
 
@@ -172,26 +117,6 @@ impl MusicClient {
     }
 }
 
-const PLAYLIST_PAGE_SIZE: usize = 1000;
-const DAILY_RECOMMEND_DIRID: u64 = 202;
-const DAILY_RECOMMENDATION_LIMIT: usize = 30;
-
-fn playlist_songlist(data: &Value) -> &[Value] {
-    data.get("songlist")
-        .or_else(|| data.get("song_list"))
-        .or_else(|| data.get("list"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
-
-fn playlist_tracks_from_value(data: &Value) -> Vec<Track> {
-    playlist_songlist(data)
-        .iter()
-        .filter_map(normalize_playlist_track)
-        .collect()
-}
-
 async fn collect_playlist_tracks<F, Fut>(
     page_size: usize,
     mut fetch_page: F,
@@ -240,6 +165,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn playlist_page(begin: usize, count: usize, total: usize) -> Value {
         let songlist = (begin..begin + count)
@@ -264,25 +190,6 @@ mod tests {
             "total_song_num": total,
             "songlist": songlist,
         })
-    }
-
-    #[test]
-    fn daily_recommendations_normalize_thirty_tracks() {
-        let songlist = (0..30)
-            .map(|index| {
-                json!({
-                    "mid": format!("daily-{index}"),
-                    "id": index + 1,
-                    "title": format!("Daily {index}"),
-                })
-            })
-            .collect::<Vec<_>>();
-        let data = json!({"songlist": songlist});
-
-        let tracks = playlist_tracks_from_value(&data);
-        assert_eq!(tracks.len(), 30);
-        assert_eq!(tracks[0].mid, "daily-0");
-        assert_eq!(tracks[29].mid, "daily-29");
     }
 
     #[tokio::test]

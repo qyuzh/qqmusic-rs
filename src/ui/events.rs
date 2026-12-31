@@ -48,41 +48,6 @@ impl From<AudioCacheError> for UiError {
     }
 }
 
-/// Loaded state for the album detail page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AlbumViewState {
-    pub(super) album_mid: String,
-    pub(super) detail: AlbumDetail,
-    pub(super) tracks: Vec<Track>,
-    pub(super) total: usize,
-    pub(super) loading: bool,
-    pub(super) generation: u64,
-}
-
-/// Loaded state for the artist detail page, including incremental song pages.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ArtistViewState {
-    pub(super) singer_mid: String,
-    pub(super) detail: SingerDetail,
-    pub(super) tracks: Vec<Track>,
-    pub(super) total: usize,
-    pub(super) page: usize,
-    pub(super) has_more: bool,
-    pub(super) loading: bool,
-    pub(super) loading_more: bool,
-    pub(super) generation: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Page {
-    Search,
-    Daily,
-    Library,
-    Cache,
-    Album(AlbumViewState),
-    Artist(ArtistViewState),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RightPanelTab {
     Lyrics,

@@ -5,14 +5,20 @@ pub mod app_services;
 pub mod audio;
 pub mod audio_cache;
 pub mod lyrics;
+// The headless build only uses the async cache persistence helpers; these sync
+// helpers are consumed by desktop preferences and unit tests.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod persistence;
+// Playback state is covered by unit tests and consumed by the desktop UI; a
+// headless non-test build intentionally leaves that surface unused.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code, unused_imports))]
+pub mod playback;
 pub mod qqmusic;
 pub mod session;
 pub mod session_supervisor;
 
 #[cfg(feature = "desktop")]
 pub mod bootstrap;
-#[cfg(feature = "desktop")]
-mod playback_mode;
 #[cfg(feature = "desktop")]
 pub mod single_instance;
 #[cfg(feature = "desktop")]

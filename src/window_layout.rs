@@ -4,11 +4,12 @@
 //! the current display when recreated, so a stale screen position cannot leave
 //! it off-screen.
 
-use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::persistence::{PersistenceError, read_json, write_json_atomic};
 
 const DEFAULT_WINDOW_WIDTH: u32 = 1240;
 const DEFAULT_WINDOW_HEIGHT: u32 = 780;
@@ -67,6 +68,16 @@ pub(crate) enum WindowLayoutStoreError {
     NoConfigDirectory,
 }
 
+impl From<PersistenceError> for WindowLayoutStoreError {
+    fn from(error: PersistenceError) -> Self {
+        match error {
+            PersistenceError::Io(error) => Self::Io(error),
+            PersistenceError::Json(error) => Self::Json(error),
+            PersistenceError::NoParentDirectory => Self::NoConfigDirectory,
+        }
+    }
+}
+
 /// Reads and atomically replaces the desktop window layout JSON file.
 #[derive(Debug, Clone)]
 pub(crate) struct WindowLayoutStore {
@@ -84,37 +95,11 @@ impl WindowLayoutStore {
     }
 
     pub(crate) fn load(&self) -> Result<Option<WindowLayout>, WindowLayoutStoreError> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&self.path)?;
-        let layout: WindowLayout = serde_json::from_slice(&bytes)?;
-        Ok(Some(layout.normalized()))
+        Ok(read_json::<WindowLayout>(&self.path)?.map(WindowLayout::normalized))
     }
 
     pub(crate) fn save(&self, layout: &WindowLayout) -> Result<(), WindowLayoutStoreError> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or(WindowLayoutStoreError::NoConfigDirectory)?;
-        fs::create_dir_all(parent)?;
-
-        let bytes = serde_json::to_vec_pretty(&layout.normalized())?;
-        let temp_path = self.path.with_extension("json.tmp");
-        fs::write(&temp_path, bytes)?;
-
-        match fs::rename(&temp_path, &self.path) {
-            Ok(()) => {}
-            Err(first_error) => {
-                // Windows refuses to replace an existing destination with rename.
-                if self.path.exists() {
-                    fs::remove_file(&self.path)?;
-                    fs::rename(&temp_path, &self.path)?;
-                } else {
-                    return Err(first_error.into());
-                }
-            }
-        }
+        write_json_atomic(&self.path, &layout.normalized())?;
         Ok(())
     }
 }

@@ -1,15 +1,16 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use futures_util::StreamExt as _;
 use reqwest::header::{REFERER, USER_AGENT};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
-use uuid::Uuid;
 
 use crate::qqmusic::client::MusicClient;
 use crate::qqmusic::error::QqMusicError;
 use crate::qqmusic::models::{Quality, StreamInfo, Track};
 use crate::qqmusic::transport::{BROWSER_UA, MUSIC_REFERER, safe_media_url};
+
+const MIN_AUDIO_DOWNLOAD_BYTES: u64 = 2048;
 
 impl MusicClient {
     pub async fn stream_url(
@@ -214,27 +215,17 @@ impl MusicClient {
         }))
     }
 
-    pub async fn download_stream(
+    /// Download `stream` to the caller-provided destination path.
+    ///
+    /// The caller owns destination selection, uniqueness and final placement;
+    /// typically [`crate::audio_cache::AudioCache::prepare_download`] supplies a
+    /// unique temporary path. On failure any partially written destination is
+    /// removed before the error is returned.
+    pub async fn download_to(
         &self,
-        track_mid: &str,
         stream: &StreamInfo,
-    ) -> Result<PathBuf, QqMusicError> {
-        if track_mid.is_empty() || track_mid.chars().any(|ch| !ch.is_ascii_alphanumeric()) {
-            return Err(QqMusicError::InvalidResponse("invalid track MID".into()));
-        }
-        let cache_dir = dirs::cache_dir()
-            .ok_or_else(|| QqMusicError::InvalidResponse("cache directory unavailable".into()))?
-            .join("qqmusic-rs")
-            .join("audio");
-        tokio::fs::create_dir_all(&cache_dir).await?;
-        let path = cache_dir.join(stream.quality.cache_filename(track_mid));
-        if let Ok(metadata) = tokio::fs::metadata(&path).await {
-            if metadata.len() >= 2048 {
-                return Ok(path);
-            }
-            let _ = tokio::fs::remove_file(&path).await;
-        }
-
+        destination: &Path,
+    ) -> Result<(), QqMusicError> {
         let response = self
             .download_http
             .get(&stream.url)
@@ -261,31 +252,37 @@ impl MusicClient {
             }
         }
 
-        // Use a unique partial file so concurrent downloads of the same track
-        // cannot truncate each other before the final atomic rename.
-        let temp_path = cache_dir.join(format!(
-            "{}-{}.{}.{}.part",
-            track_mid,
-            stream.quality.cache_key(),
-            stream.quality.extension(),
-            Uuid::new_v4().simple()
-        ));
-        let mut file = tokio::fs::File::create(&temp_path).await?;
+        let mut file = tokio::fs::File::create(destination).await?;
         let mut body = response.bytes_stream();
         let mut written = 0u64;
         while let Some(chunk) = body.next().await {
-            let chunk = chunk?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(destination).await;
+                    return Err(error.into());
+                }
+            };
             written = written.saturating_add(chunk.len() as u64);
-            file.write_all(&chunk).await?;
+            if let Err(error) = file.write_all(&chunk).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(destination).await;
+                return Err(error.into());
+            }
         }
-        file.flush().await?;
+        if let Err(error) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(destination).await;
+            return Err(error.into());
+        }
         drop(file);
 
-        if written < 2048 {
+        if written < MIN_AUDIO_DOWNLOAD_BYTES {
             // QQ Music sometimes returns a tiny, valid-looking M4A container
             // when no trial stream exists (exactly 100 bytes in practice).
             // Treat it as unavailable instead of handing it to the decoder.
-            let _ = tokio::fs::remove_file(&temp_path).await;
+            let _ = tokio::fs::remove_file(destination).await;
             if self.session().is_none() {
                 return Err(QqMusicError::AuthRequired);
             }
@@ -293,11 +290,6 @@ impl MusicClient {
                 "QQ 音乐返回了空试听片段，请检查账号权益后重试".into(),
             ));
         }
-
-        if tokio::fs::rename(&temp_path, &path).await.is_err() {
-            let _ = tokio::fs::remove_file(&path).await;
-            tokio::fs::rename(&temp_path, &path).await?;
-        }
-        Ok(path)
+        Ok(())
     }
 }

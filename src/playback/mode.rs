@@ -3,13 +3,14 @@
 //! Only the user's selected mode is stored. Queue contents remain ephemeral,
 //! so restarting the app never restores stale playback history.
 
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::runtime::Runtime;
+
+use crate::persistence::{PersistenceError, read_json, write_json_atomic};
 
 /// How automatic track advancement treats the current playback queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -60,6 +61,16 @@ pub(crate) enum PlaybackModeStoreError {
     NoConfigDirectory,
 }
 
+impl From<PersistenceError> for PlaybackModeStoreError {
+    fn from(error: PersistenceError) -> Self {
+        match error {
+            PersistenceError::Io(error) => Self::Io(error),
+            PersistenceError::Json(error) => Self::Json(error),
+            PersistenceError::NoParentDirectory => Self::NoConfigDirectory,
+        }
+    }
+}
+
 /// Reads and atomically replaces the playback-mode preference file.
 #[derive(Debug, Clone)]
 pub(crate) struct PlaybackModeStore {
@@ -77,37 +88,11 @@ impl PlaybackModeStore {
     }
 
     pub(crate) fn load(&self) -> Result<Option<PlaybackMode>, PlaybackModeStoreError> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&self.path)?;
-        let preferences: PlaybackPreferences = serde_json::from_slice(&bytes)?;
-        Ok(Some(preferences.mode))
+        Ok(read_json::<PlaybackPreferences>(&self.path)?.map(|preferences| preferences.mode))
     }
 
     pub(crate) fn save(&self, mode: PlaybackMode) -> Result<(), PlaybackModeStoreError> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or(PlaybackModeStoreError::NoConfigDirectory)?;
-        fs::create_dir_all(parent)?;
-
-        let bytes = serde_json::to_vec_pretty(&PlaybackPreferences { mode })?;
-        let temp_path = self.path.with_extension("json.tmp");
-        fs::write(&temp_path, bytes)?;
-
-        match fs::rename(&temp_path, &self.path) {
-            Ok(()) => {}
-            Err(first_error) => {
-                // Windows refuses to replace an existing destination with rename.
-                if self.path.exists() {
-                    fs::remove_file(&self.path)?;
-                    fs::rename(&temp_path, &self.path)?;
-                } else {
-                    return Err(first_error.into());
-                }
-            }
-        }
+        write_json_atomic(&self.path, &PlaybackPreferences { mode })?;
         Ok(())
     }
 }
@@ -177,23 +162,6 @@ pub(crate) fn shuffled_next_index(current: usize, len: usize, random: u64) -> Op
     }
 }
 
-/// Returns the automatic next index for the selected playback mode.
-pub(crate) fn automatic_next_index(
-    mode: PlaybackMode,
-    current: usize,
-    len: usize,
-    random: u64,
-) -> Option<usize> {
-    match mode {
-        PlaybackMode::Sequential => {
-            let next = current.saturating_add(1);
-            (next < len).then_some(next)
-        }
-        PlaybackMode::Shuffle => shuffled_next_index(current, len, random),
-        PlaybackMode::RepeatOne => (len > 0).then_some(current.min(len - 1)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,26 +190,6 @@ mod tests {
     }
 
     #[test]
-    fn automatic_advance_respects_sequential_shuffle_and_repeat_one() {
-        assert_eq!(
-            automatic_next_index(PlaybackMode::Sequential, 2, 5, 0),
-            Some(3)
-        );
-        assert_eq!(
-            automatic_next_index(PlaybackMode::Sequential, 4, 5, 0),
-            None
-        );
-        assert_eq!(
-            automatic_next_index(PlaybackMode::Shuffle, 2, 5, 0),
-            Some(3)
-        );
-        assert_eq!(
-            automatic_next_index(PlaybackMode::RepeatOne, 2, 5, 0),
-            Some(2)
-        );
-    }
-
-    #[test]
     fn stores_and_replaces_playback_mode() {
         let temp = tempfile::tempdir().unwrap();
         let store = PlaybackModeStore::new(temp.path().join("qqmusic-rs/playback.json"));
@@ -257,7 +205,7 @@ mod tests {
     fn partial_preferences_fall_back_to_sequential() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("playback.json");
-        fs::write(&path, b"{}").unwrap();
+        std::fs::write(&path, b"{}").unwrap();
         let store = PlaybackModeStore::new(path);
         assert_eq!(store.load().unwrap(), Some(PlaybackMode::Sequential));
     }

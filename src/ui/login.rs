@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 
 impl QqMusicApp {
     pub(super) fn render_login_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (status_text, can_retry): (String, bool) = match &self.login_state {
+        let (status_text, can_retry): (String, bool) = match &self.session.login_state {
             LoginState::Idle => (String::new(), false),
             LoginState::Preparing => ("正在生成微信登录二维码…".into(), false),
             LoginState::Waiting => ("请使用微信扫一扫，并在手机上确认登录".into(), false),
@@ -18,7 +18,7 @@ impl QqMusicApp {
             LoginState::Failed(error) => (error.clone(), true),
         };
 
-        let qr = if let Some(path) = self.qr_path.as_ref() {
+        let qr = if let Some(path) = self.session.qr_path.as_ref() {
             div()
                 .size(px(248.))
                 .rounded_xl()
@@ -40,11 +40,13 @@ impl QqMusicApp {
                 .items_center()
                 .justify_center()
                 .text_color(MUTED)
-                .child(if matches!(self.login_state, LoginState::Preparing) {
-                    "生成中…"
-                } else {
-                    "二维码不可用"
-                })
+                .child(
+                    if matches!(self.session.login_state, LoginState::Preparing) {
+                        "生成中…"
+                    } else {
+                        "二维码不可用"
+                    },
+                )
                 .into_any_element()
         };
 
@@ -102,11 +104,13 @@ impl QqMusicApp {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(if matches!(self.login_state, LoginState::Failed(_)) {
-                                DANGER
-                            } else {
-                                MUTED
-                            })
+                            .text_color(
+                                if matches!(self.session.login_state, LoginState::Failed(_)) {
+                                    DANGER
+                                } else {
+                                    MUTED
+                                },
+                            )
                             .child(status_text),
                     )
                     .child(actions),

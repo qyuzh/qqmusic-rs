@@ -1,129 +1,7 @@
-//! Persistent local audio cache management.
-//!
-//! Audio files remain in the cache directory while metadata, pin state and the
-//! capacity limit live in `cache.json`. This module is deliberately independent
-//! of GPUI and only owns file/index reconciliation, LRU eviction and offline
-//! lookup; network acquisition stays with `MusicClient`.
+use uuid::Uuid;
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
-
-use crate::qqmusic::{Quality, Track};
-
-/// Default automatic cache budget for unpinned audio files (1 GiB).
-pub const DEFAULT_AUDIO_CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
-/// Files smaller than this are treated as partial or invalid audio downloads.
-pub const MIN_CACHED_AUDIO_BYTES: u64 = 2048;
-
-/// Metadata for one locally cached audio file.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct AudioCacheEntry {
-    pub track: Track,
-    pub quality: Quality,
-    pub preview: bool,
-    pub size_bytes: u64,
-    pub last_accessed_secs: u64,
-    pub pinned: bool,
-}
-
-/// A snapshot rendered by the cache page and used for cache-status badges.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioCacheSnapshot {
-    pub entries: Vec<AudioCacheEntry>,
-    pub total_bytes: u64,
-    pub limit_bytes: Option<u64>,
-}
-
-impl Default for AudioCacheSnapshot {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            total_bytes: 0,
-            limit_bytes: Some(DEFAULT_AUDIO_CACHE_LIMIT_BYTES),
-        }
-    }
-}
-
-/// Resolved local audio file that can be played without requesting a stream URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachedAudio {
-    pub track: Track,
-    pub path: PathBuf,
-    pub quality: Quality,
-    pub preview: bool,
-    pub pinned: bool,
-}
-
-/// Errors from local cache metadata, file management or capacity enforcement.
-#[derive(Debug, Error)]
-pub enum AudioCacheError {
-    #[error("failed to access audio cache: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("failed to decode or encode audio cache index: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("audio cache directory is unavailable")]
-    NoCacheDirectory,
-    #[error("invalid track MID for audio cache")]
-    InvalidTrackMid,
-    #[error("audio cache entry not found")]
-    NotFound,
-    #[error("cached audio file is missing or incomplete")]
-    InvalidAudioFile,
-}
-
-/// Process-wide local audio cache shared by playback and the cache manager UI.
-#[derive(Clone)]
-pub struct AudioCache {
-    inner: Arc<AudioCacheInner>,
-}
-
-struct AudioCacheInner {
-    audio_dir: PathBuf,
-    index_path: PathBuf,
-    state: Mutex<AudioCacheState>,
-    io_lock: AsyncMutex<()>,
-}
-
-struct AudioCacheState {
-    entries: Vec<AudioCacheEntry>,
-    limit_bytes: Option<u64>,
-    loaded: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct CacheIndex {
-    #[serde(default = "default_cache_limit")]
-    limit_bytes: Option<u64>,
-    entries: Vec<AudioCacheEntry>,
-}
-
-impl Default for CacheIndex {
-    fn default() -> Self {
-        Self {
-            limit_bytes: default_cache_limit(),
-            entries: Vec::new(),
-        }
-    }
-}
-
-fn default_cache_limit() -> Option<u64> {
-    Some(DEFAULT_AUDIO_CACHE_LIMIT_BYTES)
-}
-
-struct AudioFileInfo {
-    mid: String,
-    quality: Quality,
-    size_bytes: u64,
-    modified_secs: u64,
-}
+use super::policy::*;
+use super::*;
 
 impl AudioCache {
     /// Create a cache rooted at explicit audio and index paths.
@@ -283,29 +161,74 @@ impl AudioCache {
         Ok(cached)
     }
 
-    /// Record a completed download and apply capacity eviction.
-    pub async fn record_download(
+    /// Reserve unique temporary and destination paths for one audio download.
+    pub async fn prepare_download(
         &self,
-        track: &Track,
+        track_mid: &str,
         quality: Quality,
+    ) -> Result<PendingAudioDownload, AudioCacheError> {
+        validate_track_mid(track_mid)?;
+        tokio::fs::create_dir_all(&self.inner.audio_dir).await?;
+        let final_path = self.audio_path(track_mid, quality);
+        let temp_path = self.inner.audio_dir.join(format!(
+            "{}-{}.{}.{}.part",
+            track_mid,
+            quality.cache_key(),
+            quality.extension(),
+            Uuid::new_v4().simple()
+        ));
+        Ok(PendingAudioDownload::new(
+            track_mid.to_string(),
+            quality,
+            temp_path,
+            final_path,
+        ))
+    }
+
+    /// Atomically install a downloaded file, update its metadata and enforce the cache limit.
+    pub async fn commit_download(
+        &self,
+        download: PendingAudioDownload,
+        track: &Track,
         preview: bool,
         pinned: bool,
     ) -> Result<AudioCacheSnapshot, AudioCacheError> {
         validate_track_mid(&track.mid)?;
+        if download.track_mid != track.mid
+            || download.final_path != self.audio_path(&track.mid, download.quality)
+        {
+            return Err(AudioCacheError::DownloadMismatch);
+        }
+
+        let temp_path = download.temp_path.clone();
+        let metadata = match tokio::fs::metadata(&temp_path).await {
+            Ok(metadata) if metadata.is_file() && metadata.len() >= MIN_CACHED_AUDIO_BYTES => {
+                metadata
+            }
+            Ok(_) => {
+                if let Err(error) = tokio::fs::remove_file(&temp_path).await
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(error = %error, "failed to remove invalid partial audio file");
+                }
+                return Err(AudioCacheError::InvalidAudioFile);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AudioCacheError::InvalidAudioFile);
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         let _io_guard = self.inner.io_lock.lock().await;
         let mut index = self.current_index_locked().await?;
-        let path = self.audio_path(&track.mid, quality);
-        let metadata = tokio::fs::metadata(&path).await?;
-        if metadata.len() < MIN_CACHED_AUDIO_BYTES {
-            return Err(AudioCacheError::InvalidAudioFile);
-        }
+        replace_file_async(&temp_path, &download.final_path).await?;
 
         let size_bytes = metadata.len();
         let accessed = now_secs();
         if let Some(entry) = index
             .entries
             .iter_mut()
-            .find(|entry| entry.track.mid == track.mid && entry.quality == quality)
+            .find(|entry| entry.track.mid == track.mid && entry.quality == download.quality)
         {
             entry.track = track.clone();
             entry.preview = preview;
@@ -315,7 +238,7 @@ impl AudioCache {
         } else {
             index.entries.push(AudioCacheEntry {
                 track: track.clone(),
-                quality,
+                quality: download.quality,
                 preview,
                 size_bytes,
                 last_accessed_secs: accessed,
@@ -328,6 +251,18 @@ impl AudioCache {
         self.write_index(&index).await?;
         self.install(index);
         Ok(self.snapshot())
+    }
+
+    /// Remove a temporary download without changing the committed cache.
+    pub async fn discard_download(
+        &self,
+        download: PendingAudioDownload,
+    ) -> Result<(), AudioCacheError> {
+        match tokio::fs::remove_file(download.temp_path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Pin or unpin one cached quality so automatic LRU cleanup keeps it.
@@ -419,33 +354,14 @@ impl AudioCache {
     }
 
     async fn read_index(&self) -> Result<CacheIndex, AudioCacheError> {
-        match tokio::fs::read(&self.inner.index_path).await {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CacheIndex::default()),
-            Err(error) => Err(error.into()),
-        }
+        Ok(read_json_async::<CacheIndex>(&self.inner.index_path)
+            .await?
+            .unwrap_or_default())
     }
 
     async fn write_index(&self, index: &CacheIndex) -> Result<(), AudioCacheError> {
-        let Some(parent) = self.inner.index_path.parent() else {
-            return Err(AudioCacheError::NoCacheDirectory);
-        };
-        tokio::fs::create_dir_all(parent).await?;
-        let bytes = serde_json::to_vec_pretty(index)?;
-        let temp_path = self.inner.index_path.with_extension("json.tmp");
-        tokio::fs::write(&temp_path, bytes).await?;
-        match tokio::fs::rename(&temp_path, &self.inner.index_path).await {
-            Ok(()) => Ok(()),
-            Err(first_error) => {
-                if self.inner.index_path.exists() {
-                    tokio::fs::remove_file(&self.inner.index_path).await?;
-                    tokio::fs::rename(&temp_path, &self.inner.index_path).await?;
-                    Ok(())
-                } else {
-                    Err(first_error.into())
-                }
-            }
-        }
+        write_json_atomic_async(&self.inner.index_path, index).await?;
+        Ok(())
     }
 
     fn install(&self, index: CacheIndex) {
@@ -503,28 +419,9 @@ impl AudioCache {
     }
 
     fn audio_path(&self, track_mid: &str, quality: Quality) -> PathBuf {
-        self.inner.audio_dir.join(quality.cache_filename(track_mid))
-    }
-}
-
-fn snapshot_from_parts(
-    mut entries: Vec<AudioCacheEntry>,
-    limit_bytes: Option<u64>,
-) -> AudioCacheSnapshot {
-    entries.sort_by(|left, right| {
-        right
-            .pinned
-            .cmp(&left.pinned)
-            .then_with(|| right.last_accessed_secs.cmp(&left.last_accessed_secs))
-            .then_with(|| left.track.title.cmp(&right.track.title))
-            .then_with(|| left.track.mid.cmp(&right.track.mid))
-            .then_with(|| quality_rank(right.quality).cmp(&quality_rank(left.quality)))
-    });
-    let total_bytes = entries.iter().map(|entry| entry.size_bytes).sum();
-    AudioCacheSnapshot {
-        entries,
-        total_bytes,
-        limit_bytes,
+        self.inner
+            .audio_dir
+            .join(audio_file_name(track_mid, quality))
     }
 }
 
@@ -536,49 +433,6 @@ fn cached_audio_from_entry(entry: &AudioCacheEntry, path: &Path) -> CachedAudio 
         preview: entry.preview,
         pinned: entry.pinned,
     }
-}
-
-fn enforce_limit(index: &mut CacheIndex) -> Vec<AudioCacheEntry> {
-    let Some(limit) = index.limit_bytes else {
-        return Vec::new();
-    };
-    let mut total = index
-        .entries
-        .iter()
-        .map(|entry| entry.size_bytes)
-        .sum::<u64>();
-    if total <= limit {
-        return Vec::new();
-    }
-    let mut candidates = index
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| !entry.pinned)
-        .map(|(position, entry)| (position, entry.last_accessed_secs))
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|(_, last_accessed)| *last_accessed);
-
-    let mut remove = HashSet::new();
-    for (position, _) in candidates {
-        if total <= limit {
-            break;
-        }
-        total = total.saturating_sub(index.entries[position].size_bytes);
-        remove.insert(position);
-    }
-
-    let mut kept = Vec::with_capacity(index.entries.len().saturating_sub(remove.len()));
-    let mut evicted = Vec::with_capacity(remove.len());
-    for (position, entry) in std::mem::take(&mut index.entries).into_iter().enumerate() {
-        if remove.contains(&position) {
-            evicted.push(entry);
-        } else {
-            kept.push(entry);
-        }
-    }
-    index.entries = kept;
-    evicted
 }
 
 async fn scan_audio_files(
@@ -623,54 +477,23 @@ async fn scan_audio_files(
     Ok(files)
 }
 
-fn parse_cache_filename(file_name: &str) -> Option<(String, Quality)> {
-    let path = Path::new(file_name);
-    let extension = path.extension()?.to_str()?;
-    let stem = path.file_stem()?.to_str()?;
-    let (mid, quality_key) = stem.rsplit_once('-')?;
-    if validate_track_mid(mid).is_err() {
-        return None;
-    }
-    let quality = match quality_key {
-        "standard" => Quality::Standard,
-        "high" => Quality::High,
-        "lossless" => Quality::Lossless,
-        "preview" => Quality::Preview,
-        _ => return None,
-    };
-    (quality.extension() == extension).then_some((mid.to_string(), quality))
-}
-
-fn validate_track_mid(track_mid: &str) -> Result<(), AudioCacheError> {
-    if track_mid.is_empty() || track_mid.chars().any(|ch| !ch.is_ascii_alphanumeric()) {
-        Err(AudioCacheError::InvalidTrackMid)
-    } else {
-        Ok(())
-    }
-}
-
-fn cache_key(track_mid: &str, quality: Quality) -> String {
-    format!("{track_mid}-{}", quality.cache_key())
-}
-
-fn quality_rank(quality: Quality) -> u8 {
-    match quality {
-        Quality::Lossless => 4,
-        Quality::High => 3,
-        Quality::Standard => 2,
-        Quality::Preview => 1,
-    }
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+async fn replace_file_async(temp_path: &Path, path: &Path) -> Result<(), AudioCacheError> {
+    match tokio::fs::rename(temp_path, path).await {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            if tokio::fs::metadata(path).await.is_ok() {
+                tokio::fs::remove_file(path).await?;
+                tokio::fs::rename(temp_path, path).await?;
+                Ok(())
+            } else {
+                Err(first_error.into())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -694,6 +517,24 @@ mod tests {
             .unwrap();
     }
 
+    async fn commit_audio_file(
+        cache: &AudioCache,
+        track: &Track,
+        quality: Quality,
+        bytes: usize,
+        preview: bool,
+        pinned: bool,
+    ) -> AudioCacheSnapshot {
+        let download = cache.prepare_download(&track.mid, quality).await.unwrap();
+        tokio::fs::write(download.temp_path(), vec![1u8; bytes])
+            .await
+            .unwrap();
+        cache
+            .commit_download(download, track, preview, pinned)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn records_downloads_and_reuses_exact_cache() {
         let temp = tempfile::tempdir().unwrap();
@@ -701,23 +542,87 @@ mod tests {
             temp.path().join("audio"),
             temp.path().join("config/cache.json"),
         );
-        create_audio_file(&cache, "mid1", Quality::High, 4096).await;
-
-        let snapshot = cache
-            .record_download(&track("mid1", "Song One"), Quality::High, false, false)
-            .await
-            .unwrap();
+        let song = track("mid1", "Song One");
+        let snapshot = commit_audio_file(&cache, &song, Quality::High, 4096, false, false).await;
         assert_eq!(snapshot.total_bytes, 4096);
         assert_eq!(snapshot.entries[0].track.title, "Song One");
 
         let cached = cache
-            .lookup_exact(&track("mid1", "Song One"), Quality::High)
+            .lookup_exact(&song, Quality::High)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(cached.track.title, "Song One");
         assert_eq!(cached.quality, Quality::High);
         assert_eq!(cached.path, cache.audio_path("mid1", Quality::High));
+    }
+
+    #[tokio::test]
+    async fn prepare_and_commit_own_temporary_file_lifecycle() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(
+            temp.path().join("audio"),
+            temp.path().join("config/cache.json"),
+        );
+        let song = track("mid5", "Song Five");
+        let download = cache.prepare_download("mid5", Quality::High).await.unwrap();
+        let concurrent = cache.prepare_download("mid5", Quality::High).await.unwrap();
+        assert_ne!(download.temp_path(), concurrent.temp_path());
+        assert_ne!(download.temp_path(), download.final_path());
+        assert_eq!(download.quality(), Quality::High);
+
+        let temp_path = download.temp_path().to_path_buf();
+        let final_path = download.final_path().to_path_buf();
+        tokio::fs::write(&temp_path, vec![1u8; 4096]).await.unwrap();
+        cache
+            .commit_download(download, &song, false, false)
+            .await
+            .unwrap();
+        cache.discard_download(concurrent).await.unwrap();
+
+        assert!(!temp_path.exists());
+        assert_eq!(std::fs::metadata(&final_path).unwrap().len(), 4096);
+        assert_eq!(cache.snapshot().entries[0].track.title, "Song Five");
+    }
+
+    #[tokio::test]
+    async fn commit_rejects_partial_download_and_removes_temp_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(
+            temp.path().join("audio"),
+            temp.path().join("config/cache.json"),
+        );
+        let song = track("mid6", "Song Six");
+        let download = cache.prepare_download("mid6", Quality::High).await.unwrap();
+        let temp_path = download.temp_path().to_path_buf();
+        let final_path = download.final_path().to_path_buf();
+        tokio::fs::write(&temp_path, vec![0u8; 100]).await.unwrap();
+
+        let error = cache
+            .commit_download(download, &song, false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AudioCacheError::InvalidAudioFile));
+        assert!(!temp_path.exists());
+        assert!(!final_path.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_rejects_download_reserved_for_another_track() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(
+            temp.path().join("audio"),
+            temp.path().join("config/cache.json"),
+        );
+        let download = cache
+            .prepare_download("mid7", Quality::Standard)
+            .await
+            .unwrap();
+        let error = cache
+            .commit_download(download, &track("mid8", "Other"), false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AudioCacheError::DownloadMismatch));
     }
 
     #[tokio::test]
@@ -814,11 +719,15 @@ mod tests {
             temp.path().join("audio"),
             temp.path().join("config/cache.json"),
         );
-        create_audio_file(&cache, "mid2", Quality::Standard, 4096).await;
-        cache
-            .record_download(&track("mid2", "Song Two"), Quality::Standard, false, false)
-            .await
-            .unwrap();
+        commit_audio_file(
+            &cache,
+            &track("mid2", "Song Two"),
+            Quality::Standard,
+            4096,
+            false,
+            false,
+        )
+        .await;
 
         assert!(
             cache
@@ -842,16 +751,9 @@ mod tests {
             temp.path().join("audio"),
             temp.path().join("config/cache.json"),
         );
-        create_audio_file(&cache, "mid4", Quality::Standard, 4096).await;
-        create_audio_file(&cache, "mid4", Quality::High, 4096).await;
-        cache
-            .record_download(&track("mid4", "Song Four"), Quality::Standard, false, false)
-            .await
-            .unwrap();
-        cache
-            .record_download(&track("mid4", "Song Four"), Quality::High, false, false)
-            .await
-            .unwrap();
+        let song = track("mid4", "Song Four");
+        commit_audio_file(&cache, &song, Quality::Standard, 4096, false, false).await;
+        commit_audio_file(&cache, &song, Quality::High, 4096, false, false).await;
 
         let cached = cache
             .lookup_any(&track("mid4", "Song Four"))
@@ -867,11 +769,15 @@ mod tests {
         let audio_dir = temp.path().join("audio");
         let index_path = temp.path().join("config/cache.json");
         let cache = AudioCache::new(&audio_dir, &index_path);
-        create_audio_file(&cache, "mid3", Quality::High, 4096).await;
-        cache
-            .record_download(&track("mid3", "Song Three"), Quality::High, false, false)
-            .await
-            .unwrap();
+        commit_audio_file(
+            &cache,
+            &track("mid3", "Song Three"),
+            Quality::High,
+            4096,
+            false,
+            false,
+        )
+        .await;
 
         let snapshot = cache.set_limit(None).await.unwrap();
         assert_eq!(snapshot.limit_bytes, None);

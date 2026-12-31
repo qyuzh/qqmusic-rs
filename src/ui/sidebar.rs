@@ -1,5 +1,6 @@
 use super::QqMusicApp;
-use super::events::{Page, RightPanelTab};
+use super::events::RightPanelTab;
+use super::state::Route;
 use super::theme::*;
 use crate::gpui::prelude::*;
 use crate::gpui::{AnyElement, Context, div, px, uniform_list};
@@ -8,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 
 impl QqMusicApp {
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let account_card = if let Some(account) = self.account.as_ref() {
+        let account_card = if let Some(account) = self.session.account.as_ref() {
             div()
                 .flex()
                 .flex_col()
@@ -99,7 +100,7 @@ impl QqMusicApp {
                 .into_any_element()
         };
 
-        let recent = if self.recent_tracks.is_empty() {
+        let recent = if self.playback.recent_tracks.is_empty() {
             div()
                 .flex_1()
                 .min_h(px(0.))
@@ -112,12 +113,13 @@ impl QqMusicApp {
         } else {
             uniform_list(
                 "recent-tracks-list",
-                self.recent_tracks.len(),
+                self.playback.recent_tracks.len(),
                 cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                     range
                         .map(|index| {
-                            let track = this.recent_tracks[index].clone();
+                            let track = this.playback.recent_tracks[index].clone();
                             let playing = this
+                                .playback
                                 .current_track
                                 .as_ref()
                                 .is_some_and(|current| current.mid == track.mid);
@@ -186,10 +188,10 @@ impl QqMusicApp {
             .flex_col()
             .gap_3()
             .child(div().px_2().text_xs().text_color(FAINT).child("音乐"))
-            .child(self.nav_item("搜索音乐", "⌕", Page::Search, cx))
-            .child(self.nav_item("每日推荐", "☀", Page::Daily, cx))
-            .child(self.nav_item("我的音乐", "♫", Page::Library, cx))
-            .child(self.nav_item("本地缓存", "⇩", Page::Cache, cx))
+            .child(self.nav_item("搜索音乐", "⌕", Route::Search, cx))
+            .child(self.nav_item("每日推荐", "☀", Route::Daily, cx))
+            .child(self.nav_item("我的音乐", "♫", Route::Library, cx))
+            .child(self.nav_item("本地缓存", "⇩", Route::Cache, cx))
             .child(div().h(px(1.)).w_full().bg(BORDER))
             .child(div().px_2().text_xs().text_color(FAINT).child("快捷面板"))
             .child(self.panel_item("歌词", "词", RightPanelTab::Lyrics, None, cx))
@@ -197,7 +199,7 @@ impl QqMusicApp {
                 "播放队列",
                 "列",
                 RightPanelTab::Queue,
-                Some(self.queue.len()),
+                Some(self.playback.queue.len()),
                 cx,
             ))
             .child(div().h(px(1.)).w_full().bg(BORDER))
@@ -212,7 +214,7 @@ impl QqMusicApp {
                         div()
                             .text_xs()
                             .text_color(FAINT)
-                            .child(self.recent_tracks.len().to_string()),
+                            .child(self.playback.recent_tracks.len().to_string()),
                     ),
             )
             .child(recent)
@@ -227,7 +229,7 @@ impl QqMusicApp {
         count: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let active = self.right_panel_open && self.right_panel_tab == tab;
+        let active = self.window.right_panel_open && self.window.right_panel_tab == tab;
         div()
             .id(format!("panel-{label}"))
             .flex()
@@ -267,10 +269,10 @@ impl QqMusicApp {
         &self,
         label: &'static str,
         icon: &'static str,
-        target: Page,
+        target: Route,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let active = self.page == target;
+        let active = self.navigation.route() == &target;
         div()
             .id(format!("nav-{label}"))
             .flex()
@@ -285,10 +287,9 @@ impl QqMusicApp {
             .hover(move |style| style.bg(if active { ACCENT_DARK } else { CARD }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let target = target.clone();
-                let is_daily = target == Page::Daily;
-                let is_cache = target == Page::Cache;
-                this.page = target;
-                this.nav_history.clear();
+                let is_daily = target == Route::Daily;
+                let is_cache = target == Route::Cache;
+                this.navigation.replace(target);
                 if is_daily {
                     this.load_daily_if_needed(cx);
                 }
