@@ -14,13 +14,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::app_services::AppServices;
-use crate::gpui::{AppContext as _, QuitMode};
+use crate::gpui::{App, AppContext as _, Entity, QuitMode};
 use crate::playback::{PlaybackMode, PlaybackModePersistence, PlaybackModeStore};
-use crate::single_instance::{Claim, claim as claim_single_instance};
+use crate::single_instance::{Claim, InstanceGuard, claim as claim_single_instance};
 use crate::tray::{TrayCommand, spawn_tray_service};
 use crate::ui::{QqMusicApp, configure_theme};
 use crate::user_history::{UserHistory, UserHistoryPersistence, UserHistoryStore};
-use crate::window_layout::WindowLayoutStore;
+use crate::window_layout::{WindowLayout, WindowLayoutStore};
 
 use cli::{CliAction, RunOptions};
 use lifecycle::Lifecycle;
@@ -52,118 +52,213 @@ pub fn run() {
 }
 
 fn run_desktop(options: RunOptions) {
-    let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
-    let quitting = Arc::new(AtomicBool::new(false));
-    let instance_guard = match claim_single_instance(tray_tx.clone(), quitting.clone()) {
-        Ok(Claim::Primary(guard)) => Some(guard),
-        Ok(Claim::Existing) => {
-            tracing::info!("notified existing instance to show its main window");
-            return;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-            tracing::warn!(
-                error = %error,
-                "existing instance is still transitioning; skipping duplicate launch"
-            );
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "single-instance socket unavailable; continuing without it"
-            );
-            None
-        }
+    let Some(application) = DesktopApplication::prepare(options) else {
+        return;
     };
+    application.run();
+}
 
-    let services = Arc::new(AppServices::new());
-    let window_layout_store = match WindowLayoutStore::default_location() {
+/// Single-instance ownership and UI command channels for one desktop process.
+struct DesktopInstance {
+    guard: Option<InstanceGuard>,
+    quitting: Arc<AtomicBool>,
+    tray_tx: async_channel::Sender<TrayCommand>,
+    tray_rx: async_channel::Receiver<TrayCommand>,
+}
+
+impl DesktopInstance {
+    fn claim() -> Option<Self> {
+        let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
+        let quitting = Arc::new(AtomicBool::new(false));
+        let guard = match claim_single_instance(tray_tx.clone(), quitting.clone()) {
+            Ok(Claim::Primary(guard)) => Some(guard),
+            Ok(Claim::Existing) => {
+                tracing::info!("notified existing instance to show its main window");
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::warn!(
+                    error = %error,
+                    "existing instance is still transitioning; skipping duplicate launch"
+                );
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "single-instance socket unavailable; continuing without it"
+                );
+                None
+            }
+        };
+        Some(Self {
+            guard,
+            quitting,
+            tray_tx,
+            tray_rx,
+        })
+    }
+}
+
+/// Process-wide services and persisted preferences loaded before GPUI starts.
+struct DesktopDependencies {
+    services: Arc<AppServices>,
+    window_store: Option<WindowLayoutStore>,
+    initial_window_layout: WindowLayout,
+    playback_mode_persistence: Arc<PlaybackModePersistence>,
+    user_history_persistence: Arc<UserHistoryPersistence>,
+    window_icon: Arc<image::RgbaImage>,
+}
+
+impl DesktopDependencies {
+    fn load() -> Self {
+        let services = Arc::new(AppServices::new());
+        let (window_store, initial_window_layout) = load_window_preferences();
+        let playback_mode_persistence = load_playback_mode_persistence();
+        let user_history_persistence = load_user_history_persistence();
+        Self {
+            services,
+            window_store,
+            initial_window_layout,
+            playback_mode_persistence,
+            user_history_persistence,
+            window_icon: load_window_icon(),
+        }
+    }
+}
+
+/// Primary desktop process ready to enter the GPUI event loop.
+struct DesktopApplication {
+    options: RunOptions,
+    instance: DesktopInstance,
+    dependencies: DesktopDependencies,
+}
+
+impl DesktopApplication {
+    fn prepare(options: RunOptions) -> Option<Self> {
+        let instance = DesktopInstance::claim()?;
+        Some(Self {
+            options,
+            instance,
+            dependencies: DesktopDependencies::load(),
+        })
+    }
+
+    fn run(self) {
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .with_quit_mode(QuitMode::Explicit)
+            .run(move |cx| self.start(cx));
+    }
+
+    fn start(self, cx: &mut App) {
+        gpui_kit::init(cx);
+        configure_theme(cx);
+
+        let DesktopApplication {
+            options,
+            instance,
+            dependencies,
+        } = self;
+        let DesktopInstance {
+            guard,
+            quitting,
+            tray_tx,
+            tray_rx,
+        } = instance;
+        let runtime = dependencies.services.runtime.clone();
+        let app = cx.new(|cx| {
+            QqMusicApp::new(
+                dependencies.services,
+                dependencies.playback_mode_persistence,
+                dependencies.user_history_persistence,
+                cx,
+            )
+        });
+        let window_manager = Rc::new(WindowManager::new(
+            dependencies.initial_window_layout,
+            dependencies.window_icon,
+            dependencies.window_store,
+            runtime,
+        ));
+        let lifecycle = Rc::new(Lifecycle::new(
+            quitting.clone(),
+            guard,
+            window_manager.clone(),
+        ));
+
+        lifecycle.observe_window_closed(app.clone(), cx);
+        spawn_tray_service(tray_tx, quitting);
+        if !options.start_hidden {
+            window_manager.open_initial(app.clone(), options.open_login_on_start, cx);
+        }
+        spawn_command_loop(tray_rx, app, lifecycle, cx);
+    }
+}
+
+fn spawn_command_loop(
+    tray_rx: async_channel::Receiver<TrayCommand>,
+    app: Entity<QqMusicApp>,
+    lifecycle: Rc<Lifecycle>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        while let Ok(command) = tray_rx.recv().await {
+            let quit_requested = matches!(&command, TrayCommand::Quit);
+            cx.update(|cx| lifecycle.handle_command(app.clone(), command, cx));
+            if quit_requested {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+fn load_window_preferences() -> (Option<WindowLayoutStore>, WindowLayout) {
+    let store = match WindowLayoutStore::default_location() {
         Ok(store) => Some(store),
         Err(error) => {
             tracing::warn!(error = %error, "window layout persistence unavailable");
             None
         }
     };
-    let initial_window_layout = load_window_layout(window_layout_store.as_ref());
-    let playback_mode_store = match PlaybackModeStore::default_location() {
+    let layout = load_window_layout(store.as_ref());
+    (store, layout)
+}
+
+fn load_playback_mode_persistence() -> Arc<PlaybackModePersistence> {
+    let store = match PlaybackModeStore::default_location() {
         Ok(store) => Some(store),
         Err(error) => {
             tracing::warn!(error = %error, "playback mode persistence unavailable");
             None
         }
     };
-    let initial_playback_mode = load_playback_mode(playback_mode_store.as_ref());
-    let playback_mode_persistence =
-        PlaybackModePersistence::new(playback_mode_store, initial_playback_mode);
-    let user_history_store = match UserHistoryStore::default_location() {
+    let initial = load_playback_mode(store.as_ref());
+    PlaybackModePersistence::new(store, initial)
+}
+
+fn load_user_history_persistence() -> Arc<UserHistoryPersistence> {
+    let store = match UserHistoryStore::default_location() {
         Ok(store) => Some(store),
         Err(error) => {
             tracing::warn!(error = %error, "user history persistence unavailable");
             None
         }
     };
-    let initial_user_history = load_user_history(user_history_store.as_ref());
-    let user_history_persistence =
-        UserHistoryPersistence::new(user_history_store, initial_user_history);
+    let initial = load_user_history(store.as_ref());
+    UserHistoryPersistence::new(store, initial)
+}
 
-    let window_icon = Arc::new(
+fn load_window_icon() -> Arc<image::RgbaImage> {
+    Arc::new(
         image::load_from_memory(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/icons/png/qqmusic-rs-128.png"
         )))
         .expect("decode application icon")
         .to_rgba8(),
-    );
-
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            configure_theme(cx);
-
-            let runtime = services.runtime.clone();
-            let app = cx.new(|cx| {
-                QqMusicApp::new(
-                    services.clone(),
-                    playback_mode_persistence.clone(),
-                    user_history_persistence.clone(),
-                    cx,
-                )
-            });
-            let window_manager = Rc::new(WindowManager::new(
-                initial_window_layout,
-                window_icon,
-                window_layout_store,
-                runtime,
-            ));
-            let lifecycle = Rc::new(Lifecycle::new(
-                quitting.clone(),
-                instance_guard,
-                window_manager.clone(),
-            ));
-            lifecycle.observe_window_closed(app.clone(), cx);
-            spawn_tray_service(tray_tx.clone(), quitting.clone());
-
-            if !options.start_hidden {
-                window_manager.open_initial(app.clone(), options.open_login_on_start, cx);
-            }
-
-            let command_lifecycle = lifecycle;
-            let command_app = app;
-            cx.spawn(async move |cx| {
-                while let Ok(command) = tray_rx.recv().await {
-                    let quit_requested = matches!(&command, TrayCommand::Quit);
-                    cx.update(|cx| {
-                        command_lifecycle.handle_command(command_app.clone(), command, cx);
-                    });
-                    if quit_requested {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
+    )
 }
 
 fn load_playback_mode(store: Option<&PlaybackModeStore>) -> PlaybackMode {

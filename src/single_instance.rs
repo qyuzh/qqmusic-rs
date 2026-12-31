@@ -1,7 +1,15 @@
 use crate::tray::TrayCommand;
 
+/// Outcome of trying to acquire single-instance ownership for this process.
+///
+/// `Primary` means this process owns the instance lock and must keep its
+/// [`InstanceGuard`] alive for the lifetime of the desktop process. `Existing`
+/// means a live primary accepted the activation request; the current process
+/// should exit instead of starting a second UI.
 pub enum Claim {
+    /// This process became the single primary instance.
     Primary(InstanceGuard),
+    /// An existing primary instance was notified and activated.
     Existing,
 }
 
