@@ -266,6 +266,7 @@ impl QqMusicApp {
                                     .accessibility_label("播放进度")
                                     .disabled(
                                         self.playback.current_track.is_none()
+                                            || self.playback.current_audio_path.is_none()
                                             || self.playback.duration_ms == 0
                                             || self.playback.loading_mid.is_some(),
                                     )

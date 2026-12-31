@@ -9,7 +9,7 @@ use crate::gpui::{Context, IntoElement, Render, Task, Window, div, px};
 use crate::app_services::AppServices;
 use crate::audio::{AudioCommand, AudioEvent, spawn_audio_service};
 use crate::lyrics::parse_lrc;
-use crate::playback::PlaybackModePersistence;
+use crate::playback::PlaybackPersistence;
 use crate::qqmusic::{
     Album, AlbumDetail, Artist, QrPoll, Quality, SingerDetail, Track, TrackPage, album_cover_url,
 };
@@ -52,7 +52,7 @@ pub(crate) struct QqMusicApp {
     cache: CacheUiState,
     lyrics: LyricsUiState,
     session: SessionUiState,
-    playback_mode_persistence: Arc<PlaybackModePersistence>,
+    playback_persistence: Arc<PlaybackPersistence>,
     user_history_persistence: Arc<UserHistoryPersistence>,
     error_message: Option<String>,
     _event_task: Task<()>,

@@ -1,8 +1,8 @@
-//! Ephemeral playback queue and ordering operations.
+//! Playback queue and ordering operations.
 //!
-//! Queue contents never touch disk; only the selected playback mode is persisted
-//! by [`crate::playback::mode`]. This module has no GPUI or network dependency,
-//! so all index transitions can be tested directly.
+//! This module is a pure state machine with no GPUI, network or disk access.
+//! Snapshotting and persistence belong to [`crate::playback::store`], so every
+//! index transition can be tested independently.
 
 use std::ops::Index;
 
@@ -17,7 +17,7 @@ pub(crate) enum QueueRemoval {
     Stop,
 }
 
-/// Ephemeral queue plus current index, playback mode and shuffle back-history.
+/// Queue contents plus current index, playback mode and shuffle back-history.
 #[derive(Debug, Clone)]
 pub(crate) struct PlaybackQueue {
     tracks: Vec<Track>,
@@ -42,6 +42,10 @@ impl PlaybackQueue {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.tracks.is_empty()
+    }
+
+    pub(crate) fn tracks(&self) -> &[Track] {
+        &self.tracks
     }
 
     pub(crate) fn current_index(&self) -> usize {

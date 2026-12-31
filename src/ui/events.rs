@@ -105,6 +105,7 @@ pub(super) enum AppEvent {
     PlayReady {
         generation: u64,
         track: Track,
+        start_position_ms: u64,
         result: Result<ResolvedAudio, UiError>,
     },
     DailyLoaded {

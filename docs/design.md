@@ -24,10 +24,10 @@
 - `SessionStore`：会话持久化边界。读写 `session.json`，负责 Unix 私有权限和替换写文件，不负责登录流程或业务状态转换。
 - `QqMusicApp`：GPUI 应用实体。持有 `window`、`navigation`、`search`、`library`、`album_views`、`artist_views`、`playback`、`cache`、`lyrics`、`session` 等根状态容器以及窗口绑定控件；通过 `AppServices` 启动后台任务，通过 `AppEvent`/`AudioEvent` 更新自己，不拥有 runtime 或续期循环。
 - `PlaybackQueue`：播放队列纯状态机。负责当前下标、随机历史、手动上一首/下一首、自动推进、拖拽重排、下一首播放、移除和清空，不接触 GPUI、网络或磁盘。
-- `PlaybackMode` / `PlaybackModePersistence`：播放顺序偏好边界。顺序播放、随机播放和单曲循环的推进规则在 `playback/mode.rs`，用户上次选择异步持久化到 `playback.json`；不保存队列内容。
+- `PlaybackMode` / `PlaybackSnapshot` / `PlaybackPersistence`：播放状态恢复边界。顺序播放、随机播放和单曲循环的推进规则在 `playback/mode.rs`；`playback/store.rs` 将模式、音量、完整队列、当前下标、上次播放曲目和播放进度规范化后写入 `playback.json`，后台合并连续写入，旧版只含 `mode` 的文件仍可读取。音频路径和随机历史不持久化。
 - `UserHistory` / `UserHistoryPersistence`：本地使用记录边界。保存去重且有上限的最近播放曲目和搜索历史到 `history.json`，使用后台串行写入；不保存登录凭证或播放队列。
 - `AudioCache`：本地音频缓存边界。管理 `audio/` 音频文件与 `cache.json` 元数据，负责预留唯一临时路径、原子提交/丢弃、完整性检查、LRU 清理、固定保留、离线查找和容量限制；`MusicClient` 只向调用方指定的临时路径下载，不决定最终缓存路径，也不负责播放解码。
-- `persistence`：共享的普通 JSON 持久化工具。为窗口尺寸、播放模式、使用记录和缓存索引提供同步/异步原子读写；`SessionStore` 因需要私有权限和独立凭证规则而保留自己的写入实现。
+- `persistence`：共享的普通 JSON 持久化工具。为窗口尺寸、播放快照、使用记录和缓存索引提供同步/异步原子读写；`SessionStore` 因需要私有权限和独立凭证规则而保留自己的写入实现。
 - `AudioHandle` / `AudioCommand` / `AudioEvent`：音频线程边界。UI 发送播放、暂停、切歌、跳转和音量命令，音频线程解码播放并回传进度、结束、错误和不可用事件。
 - `TrayCommand` / `single_instance`：桌面进程边界。托盘和 Unix Socket 只发送显示窗口、播放控制或退出命令；单实例通过内核文件锁串行化主实例资格，`SHOW` 会等待 UI 确认主窗口已显示并激活后才回复成功。
 - `WindowLayout` / `WindowLayoutStore`：主窗口几何偏好边界。只保存普通状态的内层宽高，读取时校验范围，恢复时由当前显示器重新居中；不保存屏幕坐标。
@@ -72,7 +72,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 1. GPUI 使用 `QuitMode::Explicit`。关闭主窗口时只清理窗口句柄和窗口绑定控件，不结束进程、音频线程或续期服务。
 2. `WindowManager` 保存可移除的主窗口句柄；再次从托盘或单实例唤醒时，已有窗口调用 `activate_window` 切到前台，已关闭的窗口则重新创建并由 Mutter 按首次 map 的焦点策略处理。重开窗口不额外调用 `activate_window`，避免创建可能残留的 `MetaStartupSequence`：Mutter 对带 `app_id` 的 xdg-activation token 会建立启动序列，若应用在其完成前退出，`ShellApp` 会在 15 秒超时前一直处于 `STARTING`，阻塞后续启动并让全局光标保持 `WAIT`。桌面入口关闭 `StartupNotify`；由于 GNOME Shell 的 `ShellApp` 缓存失效判断不比较 `StartupNotify`，入口同时使用绝对 `Exec=/usr/bin/qqmusic-rs`，让升级后的现有会话重新加载桌面项。
 3. `QqMusicApp` 通过 `observe_window_bounds` 跟踪普通状态下的内层尺寸；最大化或全屏期间保留上次普通尺寸。
-4. 关闭窗口或从托盘退出时，`WindowManager` 将最新尺寸交给后台阻塞任务写入配置目录下的 `qqmusic-rs/window.json`；下次打开窗口时读取、校验并居中创建，窗口位置不持久化。播放模式在切换时由后台阻塞任务原子写入 `playback.json`，启动时恢复；写入串行化且始终读取最新模式，避免快速切换时旧写入覆盖新模式。最近播放和搜索历史同样在变化时异步写入 `history.json`，启动时读取并做去重、截断。
+4. 关闭窗口或从托盘退出时，`WindowManager` 将最新尺寸交给后台阻塞任务写入配置目录下的 `qqmusic-rs/window.json`；下次打开窗口时读取、校验并居中创建，窗口位置不持久化。播放模式、音量、当前队列、上次播放曲目和播放进度在变更时由后台阻塞任务原子写入 `playback.json`，播放中至少每 5 秒刷新进度，启动时恢复；写入会合并连续更新并始终读取最新快照，避免拖动音量滑块时堆积大量磁盘写入。最近播放和搜索历史同样在变化时异步写入 `history.json`，启动时读取并做去重、截断。
 
 不变量：界面状态（搜索词、音量、队列、账号、最近播放）属于 `QqMusicApp`，窗口控件属于当前 Window；窗口销毁不得导致后台服务或会话丢失。
 
@@ -99,14 +99,14 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 1. 用户操作由 `QqMusicApp` 转成命令，网络请求在 `AppServices.runtime` 上执行，结果以 `AppEvent` 返回。
 2. 搜索优先请求桌面搜索接口，限流或空结果时回退到公开 Web 接口；原始响应先在协议层规范化，再变成 `Track`/`SearchResult`。
 3. 播放流程先按偏好音质查询本地缓存；命中精确且完整的缓存时直接交给 `AudioHandle`，不再请求音源 URL。未命中时先由 `AudioCache::prepare_download` 预留唯一 `.part` 路径，再让 `MusicClient::download_to` 写入该临时文件；成功后由 `AudioCache::commit_download` 原子替换最终文件并更新索引，失败时丢弃临时文件，网络或音源失败时再回退到任意可用缓存。进度条拖动和歌词行点击由 UI 钳制到有效时长后发送 `SeekMs`，音频线程通过 `AudioEvent` 回传进度、暂停、结束和错误。拖动期间 UI 保留本地预览位置，避免旧进度事件把滑块拉回。
-4. 播放模式只影响队列推进：顺序播放到队尾停止，随机播放选择不同曲目并维护上一首历史，单曲循环在 `Ended` 时重播已缓存的当前音频；手动上一首/下一首仍执行切歌。
+4. 播放模式只影响队列推进：顺序播放到队尾停止，随机播放选择不同曲目并维护上一首历史，单曲循环在 `Ended` 时重播已缓存的当前音频；手动上一首/下一首仍执行切歌。启动时从 `PlaybackSnapshot` 恢复模式、音量、队列、当前项、上次曲目和播放进度，但保持暂停且不持有音频路径；用户首次点击播放时才重新解析缓存或在线音源，并通过 `AudioCommand::PlayFile.start_position_ms` 在音频线程开始播放前完成 seek。
 5. 搜索采用 generation 丢弃过期响应；加载更多时按 MID 去重追加。每日推荐使用内存缓存按自然日复用，刷新时丢弃迟到的旧响应。
 6. 歌手/专辑名点击进入详情页，当前页面整体压入 `nav_history`，返回时恢复上一级状态。专辑页通过 `AlbumSongList` 自动翻页收集全部曲目；歌手页首屏加载 50 首，后续按页追加或一次加载剩余页，使用 generation 丢弃已退出详情页的迟到响应。
-7. 队列拖拽、下一首播放、移除和清空都调整 `queue_index` 并清理随机播放历史；移除当前曲目时播放下一个，清空队列时停止音频。
+7. 队列拖拽、下一首播放、移除和清空都调整 `queue_index` 并清理随机播放历史；移除当前曲目时播放下一个，清空队列时停止音频。队列操作、切歌成功、暂停、跳转、曲目结束和停止播放都会刷新 `PlaybackSnapshot`；播放进度事件每 5 秒触发一次后台快照写入，退出时再补一次最新快照写入。
 8. `AudioCache` 将音频文件放在缓存目录、将上限/固定状态/曲目元数据放在配置目录，并独占临时文件命名、原子提交和最终文件替换；刷新时扫描并校正文件与索引，提交下载或调整上限时按 `last_accessed_secs` 清理未固定项，固定项始终跳过淘汰。
 9. 封面由后台下载到缓存，再由 GPUI 渲染本地文件；侧边栏最近播放、歌单、搜索、每日推荐、专辑/歌手详情、缓存和队列使用虚拟列表，只创建可见行并只解码可见封面。
 
-不变量：GPUI 主线程不阻塞网络、缓存磁盘读写和音频；没有可用音频设备时应用仍可启动，界面显示不可用状态；播放队列和当前播放状态保存在应用实体中；旧搜索、旧每日推荐和旧播放请求不得覆盖新状态；固定缓存不得被自动清理。
+不变量：GPUI 主线程不阻塞网络、缓存磁盘读写和音频；没有可用音频设备时应用仍可启动，界面显示不可用状态；播放队列和当前播放状态保存在应用实体中并持久化为 `PlaybackSnapshot`；恢复后的曲目不得被误当作已加载音频源，恢复进度必须钳制到曲目时长并在首次播放时 seek；旧搜索、旧每日推荐和旧播放请求不得覆盖新状态；固定缓存不得被自动清理。
 
 ### 托盘与退出
 
@@ -130,6 +130,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 - **纯状态逻辑离开 GPUI**：队列推进和分页状态机不依赖 GPUI、网络或文件系统，UI 只绑定渲染与事件；控制器按领域拆分后，每个模块只处理自己的后台任务和事件状态转换。
 - **暂不引入 `MusicProvider` trait**：当前只有一个 QQ 音乐来源，先用 `MusicClient` 的领域 impl 保持简单；出现第二数据源或需要完整测试替身时再抽象。
 - **只持久化窗口尺寸，不持久化位置**：显示器和缩放变化后旧坐标可能把窗口放到屏幕外；用当前显示器居中恢复更可靠。
+- **播放队列与播放器状态统一持久化**：`playback.json` 保存模式、音量、队列、当前下标、上次曲目和播放进度，保证重启后界面与队列可继续使用；不保存音频路径，因为它会过期；播放进度随快照保存并钳制到曲目时长，恢复后由用户点击播放重新解析音源并从上次进度继续。连续音量和进度更新通过单写者合并，避免高频事件造成重复磁盘写入。
 - **核心库与桌面 feature 分离**：让协议、会话和音频相关逻辑可以在无 GPUI 环境下编译和测试；代价是新增桌面依赖时必须通过 feature 显式引入。
 
 ## 当前约束与演进方向

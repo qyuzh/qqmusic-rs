@@ -1,5 +1,10 @@
+use std::time::{Duration, Instant};
+
 use super::*;
+use crate::playback::PlaybackSnapshot;
 use crate::qqmusic::Lyrics;
+
+const POSITION_PERSIST_INTERVAL: Duration = Duration::from_secs(5);
 
 impl QqMusicApp {
     pub(in crate::ui) fn remember_recent(&mut self, track: Track) {
@@ -21,6 +26,27 @@ impl QqMusicApp {
             });
         self.user_history_persistence
             .save_latest(&self.services.runtime);
+    }
+
+    pub(super) fn flush_playback_persistence(&self) {
+        self.playback_persistence.set_snapshot(PlaybackSnapshot {
+            mode: self.playback.queue.mode(),
+            volume: self.playback.volume,
+            queue: self.playback.queue.tracks().to_vec(),
+            current_index: self.playback.queue.current_index(),
+            current_track: self.playback.current_track.clone(),
+            position_ms: self.playback.position_ms,
+        });
+        self.playback_persistence
+            .save_latest(&self.services.runtime);
+    }
+
+    fn persist_playback_position(&mut self) {
+        self.playback_persistence
+            .set_position(self.playback.position_ms);
+        self.playback_persistence
+            .save_latest(&self.services.runtime);
+        self.playback.last_position_persist = Instant::now();
     }
 
     pub(in crate::ui) fn play_recent_index(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -57,12 +83,14 @@ impl QqMusicApp {
     pub(in crate::ui) fn queue_play_next(&mut self, index: usize, cx: &mut Context<Self>) {
         let active = self.playback.current_track.is_some() || self.playback.loading_mid.is_some();
         if self.playback.queue.move_after_current(index, active) {
+            self.flush_playback_persistence();
             cx.notify();
         }
     }
 
     pub(in crate::ui) fn reorder_queue(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         if self.playback.queue.reorder(from, to) {
+            self.flush_playback_persistence();
             cx.notify();
         }
     }
@@ -77,6 +105,7 @@ impl QqMusicApp {
             QueueRemoval::Stop => self.stop_playback(cx),
             QueueRemoval::NoPlaybackChange => cx.notify(),
         }
+        self.flush_playback_persistence();
     }
 
     pub(in crate::ui) fn clear_queue(&mut self, cx: &mut Context<Self>) {
@@ -100,6 +129,7 @@ impl QqMusicApp {
         self.lyrics.error = None;
         self.lyrics.scroll = ScrollHandle::new();
         self.lyrics.centered_line = None;
+        self.flush_playback_persistence();
         cx.notify();
     }
 
@@ -117,20 +147,21 @@ impl QqMusicApp {
 
     pub(in crate::ui) fn cycle_playback_mode(&mut self, cx: &mut Context<Self>) {
         let next = self.playback.queue.cycle_mode();
-        self.playback_mode_persistence.set(next);
-        self.playback_mode_persistence
+        self.playback_persistence.set_mode(next);
+        self.playback_persistence
             .save_latest(&self.services.runtime);
         cx.notify();
     }
 
     pub(in crate::ui) fn resolve_and_play(&mut self, track: Track, cx: &mut Context<Self>) {
-        self.resolve_and_play_inner(track, None, cx);
+        self.resolve_and_play_inner(track, None, 0, cx);
     }
 
     pub(super) fn resolve_and_play_inner(
         &mut self,
         track: Track,
         preferred_cached_quality: Option<Quality>,
+        start_position_ms: u64,
         cx: &mut Context<Self>,
     ) {
         if self.playback.loading_mid.as_deref() == Some(track.mid.as_str()) {
@@ -139,6 +170,7 @@ impl QqMusicApp {
         self.playback.playback_generation = self.playback.playback_generation.wrapping_add(1);
         let generation = self.playback.playback_generation;
         self.playback.loading_mid = Some(track.mid.clone());
+        self.flush_playback_persistence();
         self.error_message = None;
         let client = self.services.client.clone();
         let audio_cache = self.services.audio_cache.clone();
@@ -212,6 +244,7 @@ impl QqMusicApp {
                 .send(AppEvent::PlayReady {
                     generation,
                     track,
+                    start_position_ms,
                     result,
                 })
                 .await;
@@ -220,7 +253,15 @@ impl QqMusicApp {
     }
 
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
-        if self.playback.current_track.is_none() || self.playback.loading_mid.is_some() {
+        if self.playback.loading_mid.is_some() {
+            return;
+        }
+        let Some(track) = self.playback.current_track.clone() else {
+            return;
+        };
+        if self.playback.current_audio_path.is_none() {
+            let start_position_ms = self.playback.position_ms;
+            self.resolve_and_play_inner(track, None, start_position_ms, cx);
             return;
         }
         self.audio.send(AudioCommand::Toggle);
@@ -239,6 +280,9 @@ impl QqMusicApp {
         }
         self.audio
             .send(AudioCommand::SetVolume(self.playback.volume));
+        self.playback_persistence.set_volume(self.playback.volume);
+        self.playback_persistence
+            .save_latest(&self.services.runtime);
         if let (Some(window), Some(volume_slider)) = (window, self.window.volume_slider.as_ref()) {
             volume_slider.update(cx, |slider, cx| {
                 slider.set_value(self.playback.volume * 100.0, window, cx);
@@ -269,6 +313,7 @@ impl QqMusicApp {
 
     pub(super) fn preview_progress_seek(&mut self, seconds: f32, cx: &mut Context<Self>) {
         if self.playback.current_track.is_none()
+            || self.playback.current_audio_path.is_none()
             || self.playback.loading_mid.is_some()
             || self.playback.duration_ms == 0
         {
@@ -291,6 +336,7 @@ impl QqMusicApp {
 
     pub(super) fn seek_to_ms(&mut self, requested_ms: u64, cx: &mut Context<Self>) {
         if self.playback.current_track.is_none()
+            || self.playback.current_audio_path.is_none()
             || self.playback.loading_mid.is_some()
             || self.playback.duration_ms == 0
         {
@@ -301,6 +347,7 @@ impl QqMusicApp {
         self.playback.seeking_progress = false;
         self.lyrics.centered_line = None;
         self.audio.send(AudioCommand::SeekMs(target));
+        self.persist_playback_position();
         cx.notify();
     }
 
@@ -326,6 +373,7 @@ impl QqMusicApp {
         &mut self,
         generation: u64,
         track: Track,
+        start_position_ms: u64,
         result: Result<super::ResolvedAudio, UiError>,
         cx: &mut Context<Self>,
     ) {
@@ -338,7 +386,7 @@ impl QqMusicApp {
                 self.error_message = None;
                 self.playback.current_track = Some(track.clone());
                 self.playback.duration_ms = track.duration_secs as u64 * 1000;
-                self.playback.position_ms = 0;
+                self.playback.position_ms = start_position_ms;
                 self.playback.seeking_progress = false;
                 self.playback.is_preview = resolved.preview;
                 self.playback.quality = resolved.quality;
@@ -346,7 +394,12 @@ impl QqMusicApp {
                 self.playback.is_playing = true;
                 self.remember_recent(track.clone());
                 self.playback.current_audio_path = Some(resolved.path.clone());
-                self.audio.send(AudioCommand::PlayFile(resolved.path));
+                self.playback.last_position_persist = Instant::now();
+                self.flush_playback_persistence();
+                self.audio.send(AudioCommand::PlayFile {
+                    path: resolved.path,
+                    start_position_ms,
+                });
                 let cover = track.resolved_cover_url();
                 if !cover.is_empty() {
                     self.prefetch_covers(vec![cover]);
@@ -393,9 +446,18 @@ impl QqMusicApp {
                 }
                 if !self.playback.seeking_progress {
                     self.playback.position_ms = position_ms;
+                    self.playback_persistence.set_position(position_ms);
+                    if self.playback.last_position_persist.elapsed() >= POSITION_PERSIST_INTERVAL {
+                        self.playback.last_position_persist = Instant::now();
+                        self.playback_persistence
+                            .save_latest(&self.services.runtime);
+                    }
                 }
             }
-            AudioEvent::Paused => self.playback.is_playing = false,
+            AudioEvent::Paused => {
+                self.playback.is_playing = false;
+                self.persist_playback_position();
+            }
             AudioEvent::Resumed => self.playback.is_playing = true,
             AudioEvent::Stopped => {
                 self.playback.is_playing = false;
@@ -407,12 +469,17 @@ impl QqMusicApp {
             AudioEvent::Ended => {
                 self.playback.is_playing = false;
                 self.playback.seeking_progress = false;
+                self.playback.position_ms = 0;
+                self.persist_playback_position();
                 match self.playback.queue.mode() {
                     PlaybackMode::RepeatOne => {
                         if let Some(path) = self.playback.current_audio_path.clone() {
                             self.playback.position_ms = 0;
                             self.playback.is_playing = true;
-                            self.audio.send(AudioCommand::PlayFile(path));
+                            self.audio.send(AudioCommand::PlayFile {
+                                path,
+                                start_position_ms: 0,
+                            });
                         }
                         if let Some(track) = self.playback.queue.replay_current() {
                             self.resolve_and_play(track, cx);

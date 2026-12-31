@@ -3,9 +3,9 @@
 /// Lightweight route identity; view data lives in dedicated state containers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub(in crate::ui) enum Route {
-    #[default]
     Search,
     Daily,
+    #[default]
     Library,
     Cache,
     Album(String),
@@ -21,7 +21,7 @@ pub(in crate::ui) struct NavigationState {
 impl Default for NavigationState {
     fn default() -> Self {
         Self {
-            route: Route::Search,
+            route: Route::Library,
             history: Vec::new(),
         }
     }
@@ -63,7 +63,7 @@ mod tests {
         navigation.back();
         assert_eq!(navigation.route(), &Route::Artist("singer".into()));
         navigation.back();
-        assert_eq!(navigation.route(), &Route::Search);
+        assert_eq!(navigation.route(), &Route::Library);
     }
 
     #[test]
@@ -72,6 +72,6 @@ mod tests {
         navigation.navigate(Route::Artist("singer".into()));
         navigation.replace(Route::Cache);
         navigation.back();
-        assert_eq!(navigation.route(), &Route::Search);
+        assert_eq!(navigation.route(), &Route::Library);
     }
 }

@@ -7,7 +7,10 @@ use rodio::{Decoder, DeviceSinkBuilder, Player, Source as _};
 
 #[derive(Debug, Clone)]
 pub enum AudioCommand {
-    PlayFile(PathBuf),
+    PlayFile {
+        path: PathBuf,
+        start_position_ms: u64,
+    },
     Toggle,
     Pause,
     Resume,
@@ -93,7 +96,10 @@ fn audio_loop(
         }
 
         match command_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(AudioCommand::PlayFile(path)) => {
+            Ok(AudioCommand::PlayFile {
+                path,
+                start_position_ms,
+            }) => {
                 let file = match std::fs::File::open(&path) {
                     Ok(file) => file,
                     Err(error) => {
@@ -116,15 +122,30 @@ fn audio_loop(
                     .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
                     .unwrap_or(0);
                 let next_player = Player::connect_new(mixer);
+                next_player.pause();
                 next_player.set_volume(volume);
                 next_player.append(decoder);
+                let start_position_ms = if start_position_ms > 0 {
+                    match next_player.try_seek(Duration::from_millis(start_position_ms)) {
+                        Ok(()) => start_position_ms,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %error,
+                                "failed to resume playback position; starting from beginning"
+                            );
+                            0
+                        }
+                    }
+                } else {
+                    0
+                };
                 next_player.play();
                 player = Some(next_player);
                 ended = false;
                 last_progress = Instant::now();
                 let _ = event_tx.try_send(AudioEvent::Started { duration_ms });
                 let _ = event_tx.try_send(AudioEvent::Progress {
-                    position_ms: 0,
+                    position_ms: start_position_ms,
                     duration_ms,
                 });
             }

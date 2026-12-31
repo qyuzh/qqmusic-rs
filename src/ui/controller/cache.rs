@@ -178,7 +178,7 @@ impl QqMusicApp {
             .unwrap_or(0);
         self.playback.queue.replace(tracks, queue_index);
         let quality = entry.quality;
-        self.resolve_and_play_inner(entry.track, Some(quality), cx);
+        self.resolve_and_play_inner(entry.track, Some(quality), 0, cx);
     }
 
     pub(in crate::ui) fn play_cache_all(&mut self, cx: &mut Context<Self>) {
@@ -187,7 +187,7 @@ impl QqMusicApp {
         };
         let tracks = unique_cache_tracks(&self.cache.snapshot.entries);
         self.playback.queue.replace(tracks, 0);
-        self.resolve_and_play_inner(first_entry.track, Some(first_entry.quality), cx);
+        self.resolve_and_play_inner(first_entry.track, Some(first_entry.quality), 0, cx);
     }
 
     pub(in crate::ui) fn prefetch_covers(&self, urls: Vec<String>) {

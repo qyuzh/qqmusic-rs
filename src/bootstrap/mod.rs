@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use crate::app_services::AppServices;
 use crate::gpui::{App, AppContext as _, Entity, QuitMode};
-use crate::playback::{PlaybackMode, PlaybackModePersistence, PlaybackModeStore};
+use crate::playback::{PlaybackPersistence, PlaybackSnapshot, PlaybackStore};
 use crate::single_instance::{Claim, InstanceGuard, claim as claim_single_instance};
 use crate::tray::{TrayCommand, spawn_tray_service};
 use crate::ui::{QqMusicApp, configure_theme};
@@ -135,7 +135,7 @@ struct DesktopDependencies {
     services: Arc<AppServices>,
     window_store: Option<WindowLayoutStore>,
     initial_window_layout: WindowLayout,
-    playback_mode_persistence: Arc<PlaybackModePersistence>,
+    playback_persistence: Arc<PlaybackPersistence>,
     user_history_persistence: Arc<UserHistoryPersistence>,
     window_icon: Arc<image::RgbaImage>,
 }
@@ -144,13 +144,13 @@ impl DesktopDependencies {
     fn load() -> Self {
         let services = Arc::new(AppServices::new());
         let (window_store, initial_window_layout) = load_window_preferences();
-        let playback_mode_persistence = load_playback_mode_persistence();
+        let playback_persistence = load_playback_persistence();
         let user_history_persistence = load_user_history_persistence();
         Self {
             services,
             window_store,
             initial_window_layout,
-            playback_mode_persistence,
+            playback_persistence,
             user_history_persistence,
             window_icon: load_window_icon(),
         }
@@ -214,7 +214,7 @@ impl DesktopApplication {
         let app = cx.new(|cx| {
             QqMusicApp::new(
                 dependencies.services,
-                dependencies.playback_mode_persistence,
+                dependencies.playback_persistence,
                 dependencies.user_history_persistence,
                 cx,
             )
@@ -271,16 +271,16 @@ fn load_window_preferences() -> (Option<WindowLayoutStore>, WindowLayout) {
     (store, layout)
 }
 
-fn load_playback_mode_persistence() -> Arc<PlaybackModePersistence> {
-    let store = match PlaybackModeStore::default_location() {
+fn load_playback_persistence() -> Arc<PlaybackPersistence> {
+    let store = match PlaybackStore::default_location() {
         Ok(store) => Some(store),
         Err(error) => {
-            tracing::warn!(error = %error, "playback mode persistence unavailable");
+            tracing::warn!(error = %error, "playback persistence unavailable");
             None
         }
     };
-    let initial = load_playback_mode(store.as_ref());
-    PlaybackModePersistence::new(store, initial)
+    let initial = load_playback_snapshot(store.as_ref());
+    PlaybackPersistence::new(store, initial)
 }
 
 fn load_user_history_persistence() -> Arc<UserHistoryPersistence> {
@@ -306,16 +306,16 @@ fn load_window_icon() -> Arc<image::RgbaImage> {
     )
 }
 
-fn load_playback_mode(store: Option<&PlaybackModeStore>) -> PlaybackMode {
+fn load_playback_snapshot(store: Option<&PlaybackStore>) -> PlaybackSnapshot {
     let Some(store) = store else {
-        return PlaybackMode::default();
+        return PlaybackSnapshot::default();
     };
     match store.load() {
-        Ok(Some(mode)) => mode,
-        Ok(None) => PlaybackMode::default(),
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => PlaybackSnapshot::default(),
         Err(error) => {
-            tracing::warn!(error = %error, "failed to load playback mode; using sequential");
-            PlaybackMode::default()
+            tracing::warn!(error = %error, "failed to load playback state; using defaults");
+            PlaybackSnapshot::default()
         }
     }
 }

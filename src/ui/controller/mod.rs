@@ -25,11 +25,10 @@ use session::account_profile_from_session;
 impl QqMusicApp {
     pub(crate) fn new(
         services: Arc<AppServices>,
-        playback_mode_persistence: Arc<PlaybackModePersistence>,
+        playback_persistence: Arc<PlaybackPersistence>,
         user_history_persistence: Arc<UserHistoryPersistence>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let playback_mode = playback_mode_persistence.current();
         let history = user_history_persistence.current();
         let account = services
             .client
@@ -91,8 +90,9 @@ impl QqMusicApp {
             history: history.search_history,
             ..SearchState::default()
         };
-        let mut playback_state = PlaybackUiState::new(playback_mode);
+        let mut playback_state = PlaybackUiState::new(playback_persistence.current());
         playback_state.recent_tracks = history.recent_tracks;
+        audio.send(AudioCommand::SetVolume(playback_state.volume));
 
         Self {
             services,
@@ -120,7 +120,7 @@ impl QqMusicApp {
                 account,
                 ..SessionUiState::default()
             },
-            playback_mode_persistence,
+            playback_persistence,
             user_history_persistence,
             error_message: None,
             _event_task: event_task,
@@ -240,8 +240,7 @@ impl QqMusicApp {
         cx.notify();
     }
     pub(crate) fn prepare_for_quit(&self) {
-        self.playback_mode_persistence
-            .save_latest(&self.services.runtime);
+        self.flush_playback_persistence();
         self.user_history_persistence
             .save_latest(&self.services.runtime);
         self.audio.send(AudioCommand::Stop);

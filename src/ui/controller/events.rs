@@ -13,8 +13,9 @@ impl QqMusicApp {
             AppEvent::PlayReady {
                 generation,
                 track,
+                start_position_ms,
                 result,
-            } => self.handle_play_ready(generation, track, result, cx),
+            } => self.handle_play_ready(generation, track, start_position_ms, result, cx),
             AppEvent::DailyLoaded {
                 generation,
                 day,
