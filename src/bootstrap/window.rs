@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use tokio::runtime::Runtime;
 
@@ -107,6 +108,8 @@ impl WindowManager {
         acknowledged: Option<SyncSender<()>>,
         cx: &mut App,
     ) {
+        let existing_window = self.state.borrow().handle.is_some();
+        tracing::info!(existing_window, "show window requested");
         if let Some(handle) = self.state.borrow().handle {
             if handle
                 .update(cx, |_view, window, _cx| window.activate_window())
@@ -142,6 +145,8 @@ impl WindowManager {
         cx: &mut App,
     ) {
         let layout = self.state.borrow().layout;
+        let opening_started = Instant::now();
+        tracing::info!("creating main window");
         let bounds = window_bounds_for_layout(layout, cx);
         let app_for_window = app;
         let opening = gpui_kit::open_window(
@@ -172,6 +177,16 @@ impl WindowManager {
         cx.spawn(async move |_cx| match opening.await {
             Ok((handle, _view)) => {
                 state.borrow_mut().handle = Some(handle);
+                // Do not request an xdg-activation token for a newly mapped
+                // window here. Mutter creates a startup sequence for such a
+                // token; if the app exits before it completes, ShellApp stays
+                // in STARTING for the 15s timeout and blocks immediate
+                // relaunch. A normal first-map window already takes focus when
+                // no intervening user event occurred.
+                tracing::info!(
+                    elapsed_ms = opening_started.elapsed().as_millis() as u64,
+                    "main window created"
+                );
                 send_acknowledgement(acknowledged);
             }
             Err(error) => {

@@ -4,10 +4,14 @@ Name=QQ Music RS
 Name[zh_CN]=QQ Music RS
 Comment=QQ Music desktop client built with Rust and GPUI
 Comment[zh_CN]=使用 Rust 与 GPUI 实现的 QQ 音乐桌面客户端
-Exec=qqmusic-rs
+# Keep the absolute path: GNOME Shell's cached ShellApp does not compare
+# StartupNotify, so an Exec change forces existing sessions to reload this file.
+Exec=/usr/bin/qqmusic-rs
 Icon=qqmusic-rs
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 Keywords=music;audio;player;qqmusic;微信;音乐;
-StartupNotify=true
+# Single-instance relaunches activate the existing process; do not leave the
+# desktop launcher waiting for startup completion from the forwarding process.
+StartupNotify=false
 StartupWMClass=qqmusic-rs

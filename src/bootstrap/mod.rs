@@ -11,7 +11,9 @@ mod window;
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use crate::app_services::AppServices;
 use crate::gpui::{App, AppContext as _, Entity, QuitMode};
@@ -30,7 +32,7 @@ pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,qqmusic_rs=info")),
         )
         .init();
 
@@ -58,6 +60,22 @@ fn run_desktop(options: RunOptions) {
     application.run();
 }
 
+/// Presence of desktop launch-notification variables before GPUI consumes them.
+#[derive(Debug, Clone, Copy)]
+struct LaunchEnvironment {
+    xdg_activation_token: bool,
+    desktop_startup_id: bool,
+}
+
+impl LaunchEnvironment {
+    fn detect() -> Self {
+        Self {
+            xdg_activation_token: std::env::var_os("XDG_ACTIVATION_TOKEN").is_some(),
+            desktop_startup_id: std::env::var_os("DESKTOP_STARTUP_ID").is_some(),
+        }
+    }
+}
+
 /// Single-instance ownership and UI command channels for one desktop process.
 struct DesktopInstance {
     guard: Option<InstanceGuard>,
@@ -70,10 +88,22 @@ impl DesktopInstance {
     fn claim() -> Option<Self> {
         let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
         let quitting = Arc::new(AtomicBool::new(false));
+        let launch_environment = LaunchEnvironment::detect();
         let guard = match claim_single_instance(tray_tx.clone(), quitting.clone()) {
-            Ok(Claim::Primary(guard)) => Some(guard),
+            Ok(Claim::Primary(guard)) => {
+                tracing::info!(
+                    xdg_activation_token = launch_environment.xdg_activation_token,
+                    desktop_startup_id = launch_environment.desktop_startup_id,
+                    "desktop primary instance claimed"
+                );
+                Some(guard)
+            }
             Ok(Claim::Existing) => {
-                tracing::info!("notified existing instance to show its main window");
+                tracing::info!(
+                    xdg_activation_token = launch_environment.xdg_activation_token,
+                    desktop_startup_id = launch_environment.desktop_startup_id,
+                    "single-instance activation forwarded to existing instance"
+                );
                 return None;
             }
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
@@ -132,6 +162,7 @@ struct DesktopApplication {
     options: RunOptions,
     instance: DesktopInstance,
     dependencies: DesktopDependencies,
+    quit_started: Arc<Mutex<Option<Instant>>>,
 }
 
 impl DesktopApplication {
@@ -141,14 +172,26 @@ impl DesktopApplication {
             options,
             instance,
             dependencies: DesktopDependencies::load(),
+            quit_started: Arc::new(Mutex::new(None)),
         })
     }
 
     fn run(self) {
+        let quit_started = self.quit_started.clone();
         gpui_kit::application()
             .with_assets(gpui_kit::assets::Assets)
             .with_quit_mode(QuitMode::Explicit)
             .run(move |cx| self.start(cx));
+        if let Some(elapsed_ms) = quit_started
+            .lock()
+            .ok()
+            .and_then(|started| *started)
+            .map(|started| started.elapsed().as_millis() as u64)
+        {
+            tracing::info!(elapsed_ms, "GPUI event loop exited after quit request");
+        } else {
+            tracing::info!("GPUI event loop exited");
+        }
     }
 
     fn start(self, cx: &mut App) {
@@ -159,6 +202,7 @@ impl DesktopApplication {
             options,
             instance,
             dependencies,
+            quit_started,
         } = self;
         let DesktopInstance {
             guard,
@@ -185,6 +229,7 @@ impl DesktopApplication {
             quitting.clone(),
             guard,
             window_manager.clone(),
+            quit_started,
         ));
 
         lifecycle.observe_window_closed(app.clone(), cx);
@@ -286,5 +331,27 @@ fn load_user_history(store: Option<&UserHistoryStore>) -> UserHistory {
             tracing::warn!(error = %error, "failed to load user history; starting empty");
             UserHistory::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn desktop_entry_disables_startup_notification_and_invalidates_shell_cache() {
+        let desktop = include_str!("../../packaging/qqmusic-rs.desktop");
+        assert!(
+            desktop
+                .lines()
+                .any(|line| line.trim() == "StartupNotify=false"),
+            "single-instance forwarding must not leave GNOME waiting for startup completion"
+        );
+        // GNOME Shell's ShellApp cache invalidation ignores StartupNotify, so
+        // changing Exec forces existing sessions to reload the desktop entry.
+        assert!(
+            desktop
+                .lines()
+                .any(|line| line.trim() == "Exec=/usr/bin/qqmusic-rs"),
+            "an Exec change is required to invalidate GNOME Shell's cached app info"
+        );
     }
 }

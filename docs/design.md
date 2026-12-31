@@ -70,7 +70,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 ### 窗口生命周期与尺寸
 
 1. GPUI 使用 `QuitMode::Explicit`。关闭主窗口时只清理窗口句柄和窗口绑定控件，不结束进程、音频线程或续期服务。
-2. `WindowManager` 保存可移除的主窗口句柄；再次从托盘或单实例唤醒时，已有窗口调用 `activate_window` 并激活应用，已关闭的窗口重新创建，打开完成后才发送激活确认。新窗口通过 `QqMusicApp::bind_window` 重新创建 InputState、音量 Slider 和窗口边界监听。
+2. `WindowManager` 保存可移除的主窗口句柄；再次从托盘或单实例唤醒时，已有窗口调用 `activate_window` 切到前台，已关闭的窗口则重新创建并由 Mutter 按首次 map 的焦点策略处理。重开窗口不额外调用 `activate_window`，避免创建可能残留的 `MetaStartupSequence`：Mutter 对带 `app_id` 的 xdg-activation token 会建立启动序列，若应用在其完成前退出，`ShellApp` 会在 15 秒超时前一直处于 `STARTING`，阻塞后续启动并让全局光标保持 `WAIT`。桌面入口关闭 `StartupNotify`；由于 GNOME Shell 的 `ShellApp` 缓存失效判断不比较 `StartupNotify`，入口同时使用绝对 `Exec=/usr/bin/qqmusic-rs`，让升级后的现有会话重新加载桌面项。
 3. `QqMusicApp` 通过 `observe_window_bounds` 跟踪普通状态下的内层尺寸；最大化或全屏期间保留上次普通尺寸。
 4. 关闭窗口或从托盘退出时，`WindowManager` 将最新尺寸交给后台阻塞任务写入配置目录下的 `qqmusic-rs/window.json`；下次打开窗口时读取、校验并居中创建，窗口位置不持久化。播放模式在切换时由后台阻塞任务原子写入 `playback.json`，启动时恢复；写入串行化且始终读取最新模式，避免快速切换时旧写入覆盖新模式。最近播放和搜索历史同样在变化时异步写入 `history.json`，启动时读取并做去重、截断。
 
@@ -111,10 +111,11 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 ### 托盘与退出
 
 1. 托盘线程运行 `ksni` StatusNotifierItem 服务，菜单只发送 `TrayCommand`，不直接操作 GPUI 或会话。
-2. `Lifecycle` 消费托盘和单实例命令；`ShowWindow` 复用 `WindowManager` 的创建/唤醒路径，播放控制和退出命令在 GPUI 主线程执行。
-3. 退出顺序集中为：标记 quitting → 停止单实例监听并移除 Socket → 释放单实例锁 → 保存最新窗口尺寸 → 停止音频和续期服务 → 调用 `App::quit()`。
+2. GNOME AppIndicator 扩展在派发托盘菜单项 `clicked` 前会调用 `ProvideXdgActivationToken`；在 GNOME/Wayland 下，该 token 实际是 X11 startup-notification ID。`ksni` 将 token 交给菜单回调，托盘通过 X11 `_NET_STARTUP_INFO_BEGIN` / `_NET_STARTUP_INFO` 广播 `remove: ID=<token>` 结束对应的 `MetaStartupSequence`。若不完成，Mutter 会在 15 秒超时前保持全局 `WAIT` 光标和 `ShellApp` 的 `STARTING` 状态，即使进程已经退出，也会阻塞下一次启动。
+3. `Lifecycle` 消费托盘和单实例命令；`ShowWindow` 复用 `WindowManager` 的创建/唤醒路径，播放控制和退出命令在 GPUI 主线程执行。
+4. 退出顺序集中为：标记 quitting → 停止单实例监听并移除 Socket → 释放单实例锁 → 保存最新窗口尺寸 → 停止音频和续期服务 → 调用 `App::quit()`。
 
-不变量：关闭窗口不是退出；只有托盘“退出 QQ Music RS”或显式进程终止才结束整个驻留进程。
+不变量：关闭窗口不是退出；只有托盘“退出 QQ Music RS”或显式进程终止才结束整个驻留进程；所有托盘激活 token 必须在命令派发前完成，不能遗留启动反馈副作用。
 
 ## 关键决策与取舍
 

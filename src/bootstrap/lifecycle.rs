@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::gpui::{App, Entity};
 use crate::single_instance::InstanceGuard;
@@ -15,6 +17,7 @@ pub(super) struct Lifecycle {
     quitting: Arc<AtomicBool>,
     instance_guard: RefCell<Option<InstanceGuard>>,
     window_manager: Rc<WindowManager>,
+    quit_started: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Lifecycle {
@@ -22,11 +25,13 @@ impl Lifecycle {
         quitting: Arc<AtomicBool>,
         instance_guard: Option<InstanceGuard>,
         window_manager: Rc<WindowManager>,
+        quit_started: Arc<Mutex<Option<Instant>>>,
     ) -> Self {
         Self {
             quitting,
             instance_guard: RefCell::new(instance_guard),
             window_manager,
+            quit_started,
         }
     }
 
@@ -58,12 +63,33 @@ impl Lifecycle {
     }
 
     fn quit(&self, app: &Entity<QqMusicApp>, cx: &mut App) {
+        let started = Instant::now();
+        if let Ok(mut slot) = self.quit_started.lock() {
+            *slot = Some(started);
+        }
+        tracing::info!("quit requested; stopping single-instance listener");
         self.quitting.store(true, Ordering::SeqCst);
         if let Some(guard) = self.instance_guard.borrow_mut().as_mut() {
             guard.shutdown();
         }
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "single-instance listener stopped"
+        );
         self.window_manager.save_current_layout(app, cx);
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "window layout queued for persistence"
+        );
         app.update(cx, |app, _cx| app.prepare_for_quit());
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "audio and session services prepared for quit"
+        );
         cx.quit();
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "GPUI quit requested"
+        );
     }
 }

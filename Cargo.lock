@@ -5491,6 +5491,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "x11rb",
 ]
 
 [[package]]
