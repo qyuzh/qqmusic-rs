@@ -11,6 +11,6 @@ mod transport;
 pub use client::MusicClient;
 pub use error::QqMusicError;
 pub use models::{
-    Album, Artist, Lyrics, PlaylistSummary, QrImage, QrPoll, Quality, SearchResult, StreamInfo,
-    Track, album_cover_url, format_duration,
+    Album, AlbumDetail, Artist, Lyrics, PlaylistSummary, QrImage, QrPoll, Quality, SearchResult,
+    SingerDetail, StreamInfo, Track, TrackPage, album_cover_url, format_duration,
 };

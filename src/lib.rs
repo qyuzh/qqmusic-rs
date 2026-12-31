@@ -3,6 +3,7 @@ extern crate gpui_kit as gpui;
 
 pub mod app_services;
 pub mod audio;
+pub mod audio_cache;
 pub mod lyrics;
 pub mod qqmusic;
 pub mod session;
@@ -18,5 +19,7 @@ pub mod single_instance;
 pub mod tray;
 #[cfg(feature = "desktop")]
 pub mod ui;
+#[cfg(feature = "desktop")]
+mod user_history;
 #[cfg(feature = "desktop")]
 mod window_layout;

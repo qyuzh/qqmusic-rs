@@ -2,11 +2,43 @@ use super::QqMusicApp;
 use super::events::RightPanelTab;
 use super::theme::*;
 use crate::gpui::prelude::*;
-use crate::gpui::{AnyElement, Bounds, Context, Pixels, Window, div, point, px, rgb, rgba};
+use crate::gpui::{
+    AnyElement, Bounds, Context, Pixels, Render, Window, div, point, px, rgb, rgba, uniform_list,
+};
 use crate::lyrics::active_line_index;
+use crate::qqmusic::Track;
 
 const MIN_LYRICS_EDGE_PADDING: f32 = 8.;
 const CENTERED_LYRIC_ROW_HEIGHT: f32 = 56.;
+const QUEUE_PANEL_WIDTH: f32 = 324.;
+#[cfg(test)]
+const QUEUE_LIST_HORIZONTAL_PADDING: f32 = 16.;
+#[cfg(test)]
+const QUEUE_ROW_HORIZONTAL_PADDING: f32 = 16.;
+const QUEUE_ROW_NUMBER_WIDTH: f32 = 18.;
+const QUEUE_ROW_COVER_SIZE: f32 = 36.;
+const QUEUE_ROW_DURATION_WIDTH: f32 = 28.;
+const QUEUE_ROW_DRAG_WIDTH: f32 = 20.;
+const QUEUE_ROW_NEXT_WIDTH: f32 = 42.;
+const QUEUE_ROW_REMOVE_WIDTH: f32 = 22.;
+#[cfg(test)]
+const QUEUE_ROW_GAP: f32 = 8.;
+#[cfg(test)]
+const QUEUE_ROW_GAP_COUNT: f32 = 6.;
+
+#[cfg(test)]
+fn queue_row_info_width_budget() -> f32 {
+    QUEUE_PANEL_WIDTH
+        - QUEUE_LIST_HORIZONTAL_PADDING
+        - QUEUE_ROW_HORIZONTAL_PADDING
+        - (QUEUE_ROW_NUMBER_WIDTH
+            + QUEUE_ROW_COVER_SIZE
+            + QUEUE_ROW_DURATION_WIDTH
+            + QUEUE_ROW_DRAG_WIDTH
+            + QUEUE_ROW_NEXT_WIDTH
+            + QUEUE_ROW_REMOVE_WIDTH)
+        - QUEUE_ROW_GAP * QUEUE_ROW_GAP_COUNT
+}
 
 fn lyrics_scroll_padding(viewport_height: f32) -> (f32, f32) {
     if viewport_height <= 0. {
@@ -23,6 +55,31 @@ fn lyric_center_scroll_y(
     max_scroll: Pixels,
 ) -> Pixels {
     (viewport.center().y - item.center().y).clamp(-max_scroll, px(0.))
+}
+
+#[derive(Clone)]
+struct QueueDrag {
+    from: usize,
+    title: String,
+}
+
+struct QueueDragPreview {
+    title: String,
+}
+
+impl Render for QueueDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(ACCENT)
+            .text_sm()
+            .text_color(TEXT)
+            .child(self.title.clone())
+    }
 }
 
 impl QqMusicApp {
@@ -149,6 +206,140 @@ impl QqMusicApp {
         });
     }
 
+    fn render_queue_row(
+        &self,
+        index: usize,
+        track: Track,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cover = self.render_cover(&track.resolved_cover_url(), QUEUE_ROW_COVER_SIZE);
+        let drag = QueueDrag {
+            from: index,
+            title: track.title.clone(),
+        };
+        div()
+            .id(("queue-row", index))
+            .w_full()
+            .h(px(56.))
+            .px_2()
+            .rounded_lg()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(if active { ACCENT_DARK } else { SIDEBAR })
+            .cursor_pointer()
+            .hover(|style| style.bg(CARD))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.play_queue_index(index, cx);
+            }))
+            .on_drop::<QueueDrag>(cx.listener(move |this, drag: &QueueDrag, _, cx| {
+                cx.stop_propagation();
+                this.reorder_queue(drag.from, index, cx);
+            }))
+            .child(
+                div()
+                    .w(px(QUEUE_ROW_NUMBER_WIDTH))
+                    .text_xs()
+                    .text_color(if active { ACCENT } else { FAINT })
+                    .child(if active {
+                        "▶".to_string()
+                    } else {
+                        format!("{:02}", index + 1)
+                    }),
+            )
+            .child(cover)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if active { ACCENT } else { TEXT })
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(track.title.clone()),
+                    )
+                    .child(self.render_artist_links(
+                        &track.artists,
+                        "未知歌手",
+                        &format!("queue-artists-{index}"),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w(px(QUEUE_ROW_DURATION_WIDTH))
+                    .text_xs()
+                    .text_color(FAINT)
+                    .child(track.duration_text()),
+            )
+            .child(
+                div()
+                    .id(("queue-drag", index))
+                    .w(px(QUEUE_ROW_DRAG_WIDTH))
+                    .h(px(22.))
+                    .rounded_lg()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(FAINT)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(CARD_HOVER).text_color(TEXT))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_drag(drag, |drag, _, _, cx| {
+                        cx.new(|_| QueueDragPreview {
+                            title: drag.title.clone(),
+                        })
+                    })
+                    .child("⋮⋮"),
+            )
+            .child(
+                div()
+                    .id(("queue-play-next", index))
+                    .w(px(QUEUE_ROW_NEXT_WIDTH))
+                    .h(px(22.))
+                    .rounded_lg()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(CARD_HOVER).text_color(TEXT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.queue_play_next(index, cx);
+                    }))
+                    .child("下一首"),
+            )
+            .child(
+                div()
+                    .id(("queue-remove", index))
+                    .w(px(QUEUE_ROW_REMOVE_WIDTH))
+                    .h(px(22.))
+                    .rounded_lg()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(CARD_HOVER).text_color(DANGER))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.remove_queue_track(index, cx);
+                    }))
+                    .child("×"),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_right_panel(
         &mut self,
         window: &mut Window,
@@ -170,99 +361,59 @@ impl QqMusicApp {
                         .child(div().text_xs().child("在搜索结果或歌单中点击歌曲即可加入"))
                         .into_any_element()
                 } else {
-                    let mut rows = Vec::new();
-                    for (index, track) in self.queue.iter().enumerate() {
-                        let active = index == self.queue_index;
-                        let cover = self.render_cover(&track.resolved_cover_url(), 36.);
-                        rows.push(
+                    let header = div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .pb_1()
+                        .child(div().text_xs().text_color(FAINT).child(format!(
+                            "{} · 共 {} 首",
+                            self.playback_mode.label(),
+                            self.queue.len()
+                        )))
+                        .child(
                             div()
-                                .id(("queue-row", index))
+                                .id("queue-clear")
                                 .px_2()
-                                .py_2()
-                                .rounded_lg()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .bg(if active { ACCENT_DARK } else { SIDEBAR })
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(CARD)
+                                .text_xs()
+                                .text_color(MUTED)
                                 .cursor_pointer()
-                                .hover(|style| style.bg(CARD))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.play_queue_index(index, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .w(px(18.))
-                                        .text_xs()
-                                        .text_color(if active { ACCENT } else { FAINT })
-                                        .child(if active {
-                                            "▶".to_string()
-                                        } else {
-                                            format!("{:02}", index + 1)
-                                        }),
-                                )
-                                .child(cover)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(if active { ACCENT } else { TEXT })
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(track.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(FAINT)
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(track.artist_names()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(FAINT)
-                                        .child(track.duration_text()),
-                                )
-                                .into_any_element(),
-                        );
-                    }
+                                .hover(|style| style.bg(CARD_HOVER).text_color(DANGER))
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_queue(cx)))
+                                .child("清空"),
+                        )
+                        .into_any_element();
+                    let list = uniform_list(
+                        "queue-list",
+                        self.queue.len(),
+                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            range
+                                .map(|index| {
+                                    let track = this.queue[index].clone();
+                                    let active =
+                                        index == this.queue_index && this.current_track.is_some();
+                                    this.render_queue_row(index, track, active, cx)
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px_2();
+
                     div()
                         .flex_1()
                         .min_h(px(0.))
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(
-                            div()
-                                .px_3()
-                                .pb_1()
-                                .text_xs()
-                                .text_color(FAINT)
-                                .child(format!(
-                                    "{} · 共 {} 首",
-                                    self.playback_mode.label(),
-                                    self.queue.len()
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("queue-scroll")
-                                .flex_1()
-                                .min_h(px(0.))
-                                .overflow_y_scroll()
-                                .px_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .children(rows),
-                        )
+                        .child(header)
+                        .child(list)
                         .into_any_element()
                 }
             }
@@ -382,14 +533,11 @@ impl QqMusicApp {
                                                 .text_ellipsis()
                                                 .child(track.title.clone()),
                                         )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(MUTED)
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(track.artist_names()),
-                                        ),
+                                        .child(self.render_track_metadata(
+                                            &track,
+                                            &format!("lyrics-current-{}", track.mid),
+                                            cx,
+                                        )),
                                 )
                                 .when(self.is_preview, |this| {
                                     this.child(
@@ -424,7 +572,7 @@ impl QqMusicApp {
         };
 
         div()
-            .w(px(324.))
+            .w(px(QUEUE_PANEL_WIDTH))
             .h_full()
             .bg(SIDEBAR)
             .border_l_1()
@@ -505,5 +653,12 @@ mod tests {
         assert_eq!(bottom, 200.);
         assert!(top + CENTERED_LYRIC_ROW_HEIGHT / 2.0 >= viewport_height / 2.0);
         assert!(bottom >= viewport_height / 2.0);
+    }
+
+    #[test]
+    fn queue_rows_reserve_width_for_title_and_controls() {
+        let info_width = queue_row_info_width_budget();
+        assert!(info_width >= 72.);
+        assert!(info_width < 90.);
     }
 }

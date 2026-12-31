@@ -37,6 +37,10 @@ impl Quality {
         }
     }
 
+    pub(crate) fn cache_filename(self, track_mid: &str) -> String {
+        format!("{track_mid}-{}.{}", self.cache_key(), self.extension())
+    }
+
     pub(crate) fn prefix(self) -> &'static str {
         match self {
             Self::Standard => "M500",
@@ -125,6 +129,37 @@ pub struct SearchResult {
     pub total: usize,
     pub page: usize,
     pub has_more: bool,
+}
+
+/// One page of a paginated catalog collection such as an artist's songs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackPage {
+    pub tracks: Vec<Track>,
+    pub total: usize,
+    pub page: usize,
+    pub has_more: bool,
+}
+
+/// Album header data and identity used by the album detail page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AlbumDetail {
+    pub mid: String,
+    pub name: String,
+    pub artists: Vec<Artist>,
+    pub cover_url: String,
+    pub description: String,
+    pub publish_date: String,
+    pub total_songs: usize,
+}
+
+/// Singer header data used by the artist detail page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SingerDetail {
+    pub mid: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub brief: String,
+    pub total_songs: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -8,12 +8,16 @@ use url::Url;
 
 use crate::qqmusic::client::MusicClient;
 use crate::qqmusic::error::QqMusicError;
-use crate::qqmusic::models::{Lyrics, SearchResult, Track};
-use crate::qqmusic::parsing::{decode_possible_base64, normalize_track, value_to_usize};
+use crate::qqmusic::models::{AlbumDetail, Lyrics, SearchResult, SingerDetail, Track, TrackPage};
+use crate::qqmusic::parsing::{
+    decode_possible_base64, normalize_album_detail, normalize_singer_detail, normalize_track,
+    normalize_track_page, value_to_usize,
+};
 use crate::qqmusic::transport::{BROWSER_UA, MUSIC_REFERER};
 
 const LEGACY_SEARCH_URL: &str = "https://c.y.qq.com/soso/fcgi-bin/search_cp";
 const LEGACY_LYRIC_URL: &str = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg";
+const COLLECTION_PAGE_LIMIT: usize = 100;
 
 impl MusicClient {
     pub async fn search(
@@ -126,6 +130,124 @@ impl MusicClient {
             total,
             page,
         })
+    }
+
+    /// Fetch an album's header information.
+    pub async fn album_detail(&self, album_mid: &str) -> Result<AlbumDetail, QqMusicError> {
+        ensure_collection_mid(album_mid, "album")?;
+        let data = self
+            .call_cgi(
+                "music.musichallAlbum.AlbumInfoServer",
+                "GetAlbumDetail",
+                json!({ "albumMid": album_mid, "albumID": 0 }),
+                self.web_comm(None),
+                true,
+            )
+            .await?;
+        normalize_album_detail(&data, album_mid)
+            .ok_or_else(|| QqMusicError::InvalidResponse("album detail has no MID".into()))
+    }
+
+    /// Fetch one page of songs in an album.
+    pub async fn album_songs(
+        &self,
+        album_mid: &str,
+        page: usize,
+        limit: usize,
+    ) -> Result<TrackPage, QqMusicError> {
+        ensure_collection_mid(album_mid, "album")?;
+        let page = page.max(1);
+        let limit = limit.clamp(1, COLLECTION_PAGE_LIMIT);
+        let data = self
+            .call_cgi(
+                "music.musichallAlbum.AlbumSongList",
+                "GetAlbumSongList",
+                json!({
+                    "albumMid": album_mid,
+                    "albumID": 0,
+                    "begin": (page - 1).saturating_mul(limit),
+                    "num": limit,
+                    "order": 2,
+                }),
+                self.web_comm(None),
+                true,
+            )
+            .await?;
+        Ok(normalize_track_page(&data, page, limit))
+    }
+
+    /// Collect every song in an album by following its pagination.
+    pub async fn album_tracks(&self, album_mid: &str) -> Result<Vec<Track>, QqMusicError> {
+        let mut tracks = Vec::new();
+        let mut page = 1usize;
+        loop {
+            let result = self
+                .album_songs(album_mid, page, COLLECTION_PAGE_LIMIT)
+                .await?;
+            let has_more = result.has_more;
+            let page_tracks = result.tracks;
+            if page_tracks.is_empty() {
+                break;
+            }
+            tracks.extend(page_tracks);
+            if !has_more {
+                break;
+            }
+            page = page
+                .checked_add(1)
+                .ok_or_else(|| QqMusicError::InvalidResponse("album page overflow".into()))?;
+        }
+        Ok(tracks)
+    }
+
+    /// Fetch a singer's header information.
+    pub async fn singer_detail(&self, singer_mid: &str) -> Result<SingerDetail, QqMusicError> {
+        ensure_collection_mid(singer_mid, "singer")?;
+        let data = self
+            .call_cgi(
+                "music.musichallSinger.SingerInfoInter",
+                "GetSingerDetail",
+                json!({
+                    "singer_mids": [singer_mid],
+                    "ex_singer": 1,
+                    "wiki_singer": 0,
+                    "group_singer": 0,
+                    "pic": 1,
+                    "photos": 0,
+                }),
+                self.web_comm(None),
+                true,
+            )
+            .await?;
+        normalize_singer_detail(&data, singer_mid, "未知歌手")
+            .ok_or_else(|| QqMusicError::InvalidResponse("singer detail has no MID".into()))
+    }
+
+    /// Fetch one page of songs by a singer.
+    pub async fn singer_songs(
+        &self,
+        singer_mid: &str,
+        page: usize,
+        limit: usize,
+    ) -> Result<TrackPage, QqMusicError> {
+        ensure_collection_mid(singer_mid, "singer")?;
+        let page = page.max(1);
+        let limit = limit.clamp(1, COLLECTION_PAGE_LIMIT);
+        let data = self
+            .call_cgi(
+                "musichall.song_list_server",
+                "GetSingerSongList",
+                json!({
+                    "singerMid": singer_mid,
+                    "order": 1,
+                    "begin": (page - 1).saturating_mul(limit),
+                    "num": limit,
+                }),
+                self.web_comm(None),
+                true,
+            )
+            .await?;
+        Ok(normalize_track_page(&data, page, limit))
     }
 
     pub async fn song_detail(&self, mid: &str) -> Result<Track, QqMusicError> {
@@ -307,6 +429,15 @@ impl MusicClient {
             ),
         })
     }
+}
+
+fn ensure_collection_mid(mid: &str, kind: &str) -> Result<(), QqMusicError> {
+    if mid.trim().is_empty() {
+        return Err(QqMusicError::InvalidResponse(format!(
+            "{kind} MID is empty"
+        )));
+    }
+    Ok(())
 }
 
 fn fnv1a(text: &str) -> u64 {

@@ -14,6 +14,7 @@ use crate::session::SessionStore;
 use crate::single_instance::{Claim, claim as claim_single_instance};
 use crate::tray::{TrayCommand, spawn_tray_service};
 use crate::ui::{QqMusicApp, configure_theme};
+use crate::user_history::{UserHistory, UserHistoryPersistence, UserHistoryStore};
 use crate::window_layout::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, WindowLayout, WindowLayoutStore};
 use tokio::runtime::Runtime;
 
@@ -163,6 +164,20 @@ fn load_playback_mode(store: Option<&PlaybackModeStore>) -> PlaybackMode {
     }
 }
 
+fn load_user_history(store: Option<&UserHistoryStore>) -> UserHistory {
+    let Some(store) = store else {
+        return UserHistory::default();
+    };
+    match store.load() {
+        Ok(Some(history)) => history,
+        Ok(None) => UserHistory::default(),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to load user history; starting empty");
+            UserHistory::default()
+        }
+    }
+}
+
 fn window_bounds_for_layout(layout: WindowLayout, cx: &App) -> WindowBounds {
     WindowBounds::Windowed(Bounds::centered(
         None,
@@ -297,6 +312,16 @@ pub fn run() {
     let initial_playback_mode = load_playback_mode(playback_mode_store.as_ref());
     let playback_mode_persistence =
         PlaybackModePersistence::new(playback_mode_store, initial_playback_mode);
+    let user_history_store = match UserHistoryStore::default_location() {
+        Ok(store) => Some(store),
+        Err(error) => {
+            tracing::warn!(error = %error, "user history persistence unavailable");
+            None
+        }
+    };
+    let initial_user_history = load_user_history(user_history_store.as_ref());
+    let user_history_persistence =
+        UserHistoryPersistence::new(user_history_store, initial_user_history);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -313,8 +338,14 @@ pub fn run() {
                 .expect("decode application icon")
                 .to_rgba8(),
             );
-            let app = cx
-                .new(|cx| QqMusicApp::new(services.clone(), playback_mode_persistence.clone(), cx));
+            let app = cx.new(|cx| {
+                QqMusicApp::new(
+                    services.clone(),
+                    playback_mode_persistence.clone(),
+                    user_history_persistence.clone(),
+                    cx,
+                )
+            });
             let window_state = Rc::new(RefCell::new(WindowState {
                 handle: None,
                 layout: initial_window_layout,

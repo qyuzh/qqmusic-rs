@@ -4,6 +4,7 @@ use futures_util::StreamExt as _;
 use reqwest::header::{REFERER, USER_AGENT};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
+use uuid::Uuid;
 
 use crate::qqmusic::client::MusicClient;
 use crate::qqmusic::error::QqMusicError;
@@ -226,12 +227,7 @@ impl MusicClient {
             .join("qqmusic-rs")
             .join("audio");
         tokio::fs::create_dir_all(&cache_dir).await?;
-        let path = cache_dir.join(format!(
-            "{}-{}.{}",
-            track_mid,
-            stream.quality.cache_key(),
-            stream.quality.extension()
-        ));
+        let path = cache_dir.join(stream.quality.cache_filename(track_mid));
         if let Ok(metadata) = tokio::fs::metadata(&path).await {
             if metadata.len() >= 2048 {
                 return Ok(path);
@@ -265,7 +261,15 @@ impl MusicClient {
             }
         }
 
-        let temp_path = path.with_extension(format!("{}.part", stream.quality.extension()));
+        // Use a unique partial file so concurrent downloads of the same track
+        // cannot truncate each other before the final atomic rename.
+        let temp_path = cache_dir.join(format!(
+            "{}-{}.{}.{}.part",
+            track_mid,
+            stream.quality.cache_key(),
+            stream.quality.extension(),
+            Uuid::new_v4().simple()
+        ));
         let mut file = tokio::fs::File::create(&temp_path).await?;
         let mut body = response.bytes_stream();
         let mut written = 0u64;

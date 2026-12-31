@@ -70,18 +70,19 @@ impl QqMusicApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.sync_playback_slider(window, cx);
-        let (title, artists, cover) = if let Some(track) = self.current_track.as_ref() {
-            (
-                track.title.clone(),
-                track.artist_names(),
-                track.resolved_cover_url(),
-            )
+        let (title, cover) = if let Some(track) = self.current_track.as_ref() {
+            (track.title.clone(), track.resolved_cover_url())
         } else {
-            (
-                "还没有播放歌曲".into(),
-                "选择一首歌曲开始播放".into(),
-                String::new(),
-            )
+            ("还没有播放歌曲".into(), String::new())
+        };
+        let metadata = if let Some(track) = self.current_track.as_ref() {
+            self.render_track_metadata(track, &format!("player-{}", track.mid), cx)
+        } else {
+            div()
+                .text_xs()
+                .text_color(MUTED)
+                .child("选择一首歌曲开始播放")
+                .into_any_element()
         };
         let cover_element = self.render_cover(&cover, 58.);
 
@@ -118,30 +119,44 @@ impl QqMusicApp {
                                     .text_ellipsis()
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(MUTED)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(artists),
-                            )
+                            .child(metadata)
                             .when(self.current_track.is_some(), |this| {
                                 this.child(
-                                    div().mt_1().flex().items_center().gap_2().child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(if self.is_preview {
-                                                rgba(0x6b4b17cc)
-                                            } else {
-                                                ACCENT_DARK
-                                            })
-                                            .text_xs()
-                                            .text_color(if self.is_preview { WARN } else { ACCENT })
-                                            .child(self.quality.label()),
-                                    ),
+                                    div()
+                                        .mt_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(if self.is_preview {
+                                                    rgba(0x6b4b17cc)
+                                                } else {
+                                                    ACCENT_DARK
+                                                })
+                                                .text_xs()
+                                                .text_color(if self.is_preview {
+                                                    WARN
+                                                } else {
+                                                    ACCENT
+                                                })
+                                                .child(self.quality.label()),
+                                        )
+                                        .when(self.playing_from_cache, |this| {
+                                            this.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(CARD)
+                                                    .text_xs()
+                                                    .text_color(MUTED)
+                                                    .child("本地缓存"),
+                                            )
+                                        }),
                                 )
                             }),
                     ),

@@ -13,10 +13,15 @@ use gpui_kit::component::slider::SliderState;
 
 use crate::app_services::AppServices;
 use crate::audio::{AudioCommand, AudioEvent, spawn_audio_service};
+use crate::audio_cache::AudioCacheSnapshot;
 use crate::lyrics::{LyricLine, parse_lrc};
 use crate::playback_mode::{PlaybackMode, PlaybackModePersistence};
-use crate::qqmusic::{PlaylistSummary, QqMusicError, QrPoll, Quality, SearchResult, Track};
+use crate::qqmusic::{
+    Album, AlbumDetail, Artist, PlaylistSummary, QrPoll, Quality, SearchResult, SingerDetail,
+    Track, TrackPage, album_cover_url,
+};
 use crate::session::AccountProfile;
+use crate::user_history::UserHistoryPersistence;
 use crate::window_layout::WindowLayout;
 
 mod components;
@@ -43,14 +48,21 @@ pub(crate) struct QqMusicApp {
     playback_slider: Option<Entity<SliderState>>,
     window_layout: WindowLayout,
     search_query: String,
+    active_search_query: String,
+    search_generation: u64,
+    searching_more: bool,
     _subscriptions: Vec<Subscription>,
     _event_task: Task<()>,
     _audio_forward_task: Task<()>,
 
     page: Page,
+    nav_history: Vec<Page>,
+    detail_generation: u64,
     right_panel_open: bool,
     right_panel_tab: RightPanelTab,
     recent_tracks: Vec<Track>,
+    search_history: Vec<String>,
+    user_history_persistence: Arc<UserHistoryPersistence>,
     searching: bool,
     has_searched: bool,
     search_result: SearchResult,
@@ -62,6 +74,15 @@ pub(crate) struct QqMusicApp {
     selected_playlist_cover: Option<String>,
     playlist_tracks: Vec<Track>,
     loading_playlist: bool,
+    daily_tracks: Vec<Track>,
+    daily_loaded_day: Option<u64>,
+    daily_generation: u64,
+    loading_daily: bool,
+    cache_snapshot: AudioCacheSnapshot,
+    cache_loading: bool,
+    cache_generation: u64,
+    cache_downloading: HashSet<String>,
+    cache_notice: Option<String>,
 
     queue: Vec<Track>,
     queue_index: usize,
@@ -70,8 +91,10 @@ pub(crate) struct QqMusicApp {
     shuffle_history: Vec<usize>,
     current_track: Option<Track>,
     loading_mid: Option<String>,
+    playback_generation: u64,
     is_playing: bool,
     is_preview: bool,
+    playing_from_cache: bool,
     current_audio_path: Option<PathBuf>,
     volume: f32,
     volume_before_mute: f32,
@@ -98,9 +121,13 @@ pub(crate) struct QqMusicApp {
 
 impl Render for QqMusicApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main_content = match self.page {
+        let main_content = match &self.page {
             Page::Search => self.render_search_page(cx),
+            Page::Daily => self.render_daily_page(cx),
             Page::Library => self.render_library_page(cx),
+            Page::Cache => self.render_cache_page(cx),
+            Page::Album(state) => self.render_album_page(state, cx),
+            Page::Artist(state) => self.render_artist_page(state, cx),
         };
         let player_bar = self.render_player_bar(window, cx);
         let right_panel = self

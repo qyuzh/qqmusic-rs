@@ -2,7 +2,7 @@ use super::QqMusicApp;
 use super::events::{Page, RightPanelTab};
 use super::theme::*;
 use crate::gpui::prelude::*;
-use crate::gpui::{AnyElement, Context, div, px};
+use crate::gpui::{AnyElement, Context, div, px, uniform_list};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 
@@ -101,6 +101,8 @@ impl QqMusicApp {
 
         let recent = if self.recent_tracks.is_empty() {
             div()
+                .flex_1()
+                .min_h(px(0.))
                 .px_3()
                 .py_2()
                 .text_xs()
@@ -108,65 +110,69 @@ impl QqMusicApp {
                 .child("播放过的歌曲会出现在这里")
                 .into_any_element()
         } else {
-            let mut rows = Vec::new();
-            for (index, track) in self.recent_tracks.iter().take(4).enumerate() {
-                let playing = self
-                    .current_track
-                    .as_ref()
-                    .is_some_and(|current| current.mid == track.mid);
-                rows.push(
-                    div()
-                        .id(("recent-row", index))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(CARD))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.play_recent_index(index, cx);
-                        }))
-                        .child(
+            uniform_list(
+                "recent-tracks-list",
+                self.recent_tracks.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|index| {
+                            let track = this.recent_tracks[index].clone();
+                            let playing = this
+                                .current_track
+                                .as_ref()
+                                .is_some_and(|current| current.mid == track.mid);
                             div()
-                                .w(px(16.))
-                                .text_xs()
-                                .text_color(if playing { ACCENT } else { FAINT })
-                                .child(if playing { "▶" } else { "♪" }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
+                                .id(("recent-row", index))
+                                .w_full()
+                                .h(px(46.))
+                                .px_3()
+                                .rounded_lg()
+                                .overflow_hidden()
                                 .flex()
-                                .flex_col()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(CARD))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.play_recent_index(index, cx);
+                                }))
                                 .child(
                                     div()
+                                        .w(px(16.))
                                         .text_xs()
-                                        .text_color(if playing { ACCENT } else { TEXT })
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(track.title.clone()),
+                                        .text_color(if playing { ACCENT } else { FAINT })
+                                        .child(if playing { "▶" } else { "♪" }),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(FAINT)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(track.artist_names()),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(rows)
-                .into_any_element()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if playing { ACCENT } else { TEXT })
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .child(track.title.clone()),
+                                        )
+                                        .child(this.render_artist_links(
+                                            &track.artists,
+                                            "未知歌手",
+                                            &format!("recent-artists-{index}"),
+                                            cx,
+                                        )),
+                                )
+                                .into_any_element()
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .into_any_element()
         };
 
         div()
@@ -181,7 +187,9 @@ impl QqMusicApp {
             .gap_3()
             .child(div().px_2().text_xs().text_color(FAINT).child("音乐"))
             .child(self.nav_item("搜索音乐", "⌕", Page::Search, cx))
+            .child(self.nav_item("每日推荐", "☀", Page::Daily, cx))
             .child(self.nav_item("我的音乐", "♫", Page::Library, cx))
+            .child(self.nav_item("本地缓存", "⇩", Page::Cache, cx))
             .child(div().h(px(1.)).w_full().bg(BORDER))
             .child(div().px_2().text_xs().text_color(FAINT).child("快捷面板"))
             .child(self.panel_item("歌词", "词", RightPanelTab::Lyrics, None, cx))
@@ -208,7 +216,6 @@ impl QqMusicApp {
                     ),
             )
             .child(recent)
-            .child(div().flex_1())
             .child(account_card)
             .into_any_element()
     }
@@ -277,7 +284,17 @@ impl QqMusicApp {
             .cursor_pointer()
             .hover(move |style| style.bg(if active { ACCENT_DARK } else { CARD }))
             .on_click(cx.listener(move |this, _, _, cx| {
+                let target = target.clone();
+                let is_daily = target == Page::Daily;
+                let is_cache = target == Page::Cache;
                 this.page = target;
+                this.nav_history.clear();
+                if is_daily {
+                    this.load_daily_if_needed(cx);
+                }
+                if is_cache {
+                    this.refresh_audio_cache(cx);
+                }
                 cx.notify();
             }))
             .child(div().w(px(20.)).child(icon))
