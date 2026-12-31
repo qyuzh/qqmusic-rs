@@ -77,6 +77,10 @@ cargo check --no-default-features --lib
 - [设计文档](docs/design.md)：模块边界、关键流程、并发不变量和设计取舍。
 - [AGENTS.md](AGENTS.md)：编码 agent 的项目结构、质量门槛和修改规范。
 
+## License
+
+本项目采用 [MIT License](LICENSE)。
+
 ## 已知限制
 
 - 这是原型，不是腾讯授权客户端；上游接口、字段和风控策略可能变化。
