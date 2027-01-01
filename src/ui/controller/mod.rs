@@ -13,6 +13,11 @@ use crate::window_layout::WindowLayout;
 const SEARCH_PAGE_SIZE: usize = 30;
 const ARTIST_PAGE_SIZE: usize = 50;
 
+fn window_layout_from_bounds(bounds: crate::gpui::WindowBounds) -> Option<WindowLayout> {
+    let size = bounds.get_bounds().size;
+    WindowLayout::from_window_size(size.width.as_f32(), size.height.as_f32())
+}
+
 mod cache;
 mod catalog;
 mod events;
@@ -211,12 +216,10 @@ impl QqMusicApp {
             return;
         }
 
-        // Window bounds include Linux client-side shadow insets; persist the
-        // inner bounds so reopening the window does not grow it every launch.
-        let bounds = window.inner_window_bounds().get_bounds().size;
-        if let Some(layout) =
-            WindowLayout::from_window_size(bounds.width.as_f32(), bounds.height.as_f32())
-        {
+        // Persist the same platform bounds that WindowOptions accepts when
+        // recreating the window. Inner bounds exclude the Linux client shadow
+        // and would shave another inset off the size on every reopen.
+        if let Some(layout) = window_layout_from_bounds(window.window_bounds()) {
             self.window.layout = layout;
         }
     }
@@ -245,5 +248,26 @@ impl QqMusicApp {
             .save_latest(&self.services.runtime);
         self.audio.send(AudioCommand::Stop);
         self.services.session_supervisor.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpui::{Bounds, WindowBounds, point, px, size};
+
+    #[test]
+    fn restored_window_bounds_round_trip_without_shrinking() {
+        let expected = WindowLayout::default();
+        let mut layout = expected;
+
+        for _ in 0..10 {
+            let bounds = WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(layout.width as f32), px(layout.height as f32)),
+            ));
+            layout = window_layout_from_bounds(bounds).expect("valid window bounds");
+            assert_eq!(layout, expected);
+        }
     }
 }

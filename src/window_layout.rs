@@ -11,16 +11,18 @@ use thiserror::Error;
 
 use crate::persistence::{PersistenceError, read_json, write_json_atomic};
 
-const DEFAULT_WINDOW_WIDTH: u32 = 1240;
-const DEFAULT_WINDOW_HEIGHT: u32 = 780;
+const DEFAULT_WINDOW_WIDTH: u32 = 1400;
+const DEFAULT_WINDOW_HEIGHT: u32 = 950;
 pub(crate) const MIN_WINDOW_WIDTH: u32 = 960;
 pub(crate) const MIN_WINDOW_HEIGHT: u32 = 640;
 const MAX_WINDOW_DIMENSION: u32 = 16_384;
 
 /// Last known normal main-window dimensions.
 ///
-/// `width` and `height` exclude platform shadow/decorations (inner bounds), so
-/// reopening a restored layout keeps the visible window size stable.
+/// Stored in the same platform-bounds coordinate space as
+/// `WindowOptions.window_bounds` (including Linux client-shadow insets), so
+/// reusing a saved value when creating a window is idempotent. This is the
+/// outer platform bounds, not `inner_window_bounds()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct WindowLayout {
@@ -111,7 +113,7 @@ mod tests {
     #[test]
     fn default_layout_is_valid() {
         let layout = WindowLayout::default();
-        assert_eq!((layout.width, layout.height), (1240, 780));
+        assert_eq!((layout.width, layout.height), (1400, 950));
     }
 
     #[test]
