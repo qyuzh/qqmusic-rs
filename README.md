@@ -40,6 +40,8 @@ cargo run
 
 调试日志使用 `RUST_LOG=qqmusic_rs=debug cargo run -- --open-login`。日志不会输出二维码 uuid、code 或会话 token。
 
+Linux 下默认优先使用 Wayland；若 Wayland 窗口初始化失败且 X11 可用，应用会在同一进程内切换到 X11/XWayland 后重试。可用 `QQMUSIC_DISPLAY_BACKEND=wayland` 或 `QQMUSIC_DISPLAY_BACKEND=x11` 强制指定后端。
+
 ## 构建与安装
 
 ```bash

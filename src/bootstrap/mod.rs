@@ -6,6 +6,7 @@
 
 mod cli;
 mod diagnostics;
+mod display;
 mod lifecycle;
 mod window;
 
@@ -233,10 +234,14 @@ impl DesktopApplication {
 
     fn run(self) {
         let quit_started = self.quit_started.clone();
-        gpui_kit::application()
+        let application = gpui_kit::application()
             .with_assets(gpui_kit::assets::Assets)
-            .with_quit_mode(QuitMode::Explicit)
-            .run(move |cx| self.start(cx));
+            .with_quit_mode(QuitMode::Explicit);
+        let application = match display::preferred_windowing_request() {
+            Some(request) => application.with_windowing(request),
+            None => application,
+        };
+        application.run(move |cx| self.start(cx));
         if let Some(elapsed_ms) = quit_started
             .lock()
             .ok()

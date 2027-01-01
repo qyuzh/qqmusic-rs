@@ -97,13 +97,18 @@ impl WindowManager {
         .detach();
     }
 
-    pub(super) fn open_initial(&self, app: Entity<QqMusicApp>, open_login: bool, cx: &mut App) {
-        self.open(app, open_login, None, cx);
+    pub(super) fn open_initial(
+        self: &Rc<Self>,
+        app: Entity<QqMusicApp>,
+        open_login: bool,
+        cx: &mut App,
+    ) {
+        self.open(app, open_login, None, cx, true);
         cx.activate(true);
     }
 
     pub(super) fn show(
-        &self,
+        self: &Rc<Self>,
         app: Entity<QqMusicApp>,
         acknowledged: Option<SyncSender<()>>,
         cx: &mut App,
@@ -122,7 +127,7 @@ impl WindowManager {
             self.state.borrow_mut().handle = None;
         }
 
-        self.open(app, false, acknowledged, cx);
+        self.open(app, false, acknowledged, cx, true);
         cx.activate(true);
     }
 
@@ -138,17 +143,18 @@ impl WindowManager {
     }
 
     fn open(
-        &self,
+        self: &Rc<Self>,
         app: Entity<QqMusicApp>,
         open_login: bool,
         acknowledged: Option<SyncSender<()>>,
         cx: &mut App,
+        allow_x11_fallback: bool,
     ) {
         let layout = self.state.borrow().layout;
         let opening_started = Instant::now();
         tracing::info!("creating main window");
         let bounds = window_bounds_for_layout(layout, cx);
-        let app_for_window = app;
+        let app_for_window = app.clone();
         let opening = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
@@ -174,7 +180,8 @@ impl WindowManager {
         );
 
         let state = self.state.clone();
-        cx.spawn(async move |_cx| match opening.await {
+        let manager = self.clone();
+        cx.spawn(async move |cx| match opening.await {
             Ok((handle, _view)) => {
                 state.borrow_mut().handle = Some(handle);
                 // Do not request an xdg-activation token for a newly mapped
@@ -191,6 +198,28 @@ impl WindowManager {
             }
             Err(error) => {
                 tracing::warn!(error = %error, "failed to open main window");
+                if !allow_x11_fallback {
+                    return;
+                }
+                let Some(request) = super::display::x11_fallback_request() else {
+                    return;
+                };
+                tracing::info!("retrying main window with X11/XWayland display backend");
+                let detach =
+                    cx.update(|cx| cx.request_windowing(crate::gpui::WindowingRequest::Headless));
+                if let Err(error) = detach.await {
+                    tracing::warn!(error = %error, "failed to detach Wayland display backend");
+                    return;
+                }
+                let switch = cx.update(|cx| cx.request_windowing(request));
+                match switch.await {
+                    Ok(()) => cx.update(|cx| {
+                        manager.open(app, open_login, acknowledged, cx, false);
+                    }),
+                    Err(error) => {
+                        tracing::warn!(error = %error, "failed to switch to X11 display backend");
+                    }
+                }
             }
         })
         .detach();
