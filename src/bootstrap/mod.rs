@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::app_command::AppCommand;
-use crate::app_services::AppServices;
+use crate::app_services::{AppServices, StorageLocations};
 use crate::gpui::{App, Entity, QuitMode};
 use crate::playback::{PlaybackPersistence, PlaybackSnapshot, PlaybackStore};
 use crate::single_instance::{
@@ -135,7 +135,10 @@ fn run_desktop(options: RunOptions) {
             }
         }
     };
-    let application = DesktopApplication::new(options, startup);
+    let Some(dependencies) = DesktopDependencies::load() else {
+        return;
+    };
+    let application = DesktopApplication::new(options, startup, dependencies);
     application.run();
 }
 
@@ -174,19 +177,35 @@ struct DesktopDependencies {
 }
 
 impl DesktopDependencies {
-    fn load() -> Self {
-        let services = Arc::new(AppServices::new());
+    fn load() -> Option<Self> {
+        let storage = match StorageLocations::resolve() {
+            Ok(storage) => storage,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "standard storage locations unavailable; using temporary locations"
+                );
+                StorageLocations::temporary()
+            }
+        };
+        let services = match AppServices::start(storage) {
+            Ok(services) => Arc::new(services),
+            Err(error) => {
+                tracing::error!(error = %error, "failed to start application services");
+                return None;
+            }
+        };
         let (window_store, initial_window_layout) = load_window_preferences();
         let playback_persistence = load_playback_persistence();
         let user_history_persistence = load_user_history_persistence();
-        Self {
+        Some(Self {
             services,
             window_store,
             initial_window_layout,
             playback_persistence,
             user_history_persistence,
             window_icon: load_window_icon(),
-        }
+        })
     }
 }
 
@@ -199,11 +218,15 @@ struct DesktopApplication {
 }
 
 impl DesktopApplication {
-    fn new(options: RunOptions, startup: DesktopStartup) -> Self {
+    fn new(
+        options: RunOptions,
+        startup: DesktopStartup,
+        dependencies: DesktopDependencies,
+    ) -> Self {
         Self {
             options,
             startup,
-            dependencies: DesktopDependencies::load(),
+            dependencies,
             quit_started: Arc::new(Mutex::new(None)),
         }
     }
