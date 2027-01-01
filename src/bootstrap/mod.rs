@@ -1,7 +1,7 @@
 //! Desktop process bootstrap.
 //!
 //! Keeps CLI dispatch, service construction, single-instance ownership,
-//! tray-command handling and window/quit lifecycles separated from the UI
+//! application-command handling and window/quit lifecycles separated from the UI
 //! implementation while preserving one process-wide [`AppServices`] instance.
 
 mod cli;
@@ -15,11 +15,14 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::app_command::AppCommand;
 use crate::app_services::AppServices;
 use crate::gpui::{App, AppContext as _, Entity, QuitMode};
 use crate::playback::{PlaybackPersistence, PlaybackSnapshot, PlaybackStore};
-use crate::single_instance::{Claim, InstanceGuard, claim as claim_single_instance};
-use crate::tray::{TrayCommand, spawn_tray_service};
+use crate::single_instance::{
+    LaunchDecision, PrimaryInstance, resolve_launch as resolve_instance_launch,
+};
+use crate::tray::spawn_tray_service;
 use crate::ui::{QqMusicApp, configure_theme};
 use crate::user_history::{UserHistory, UserHistoryPersistence, UserHistoryStore};
 use crate::window_layout::{WindowLayout, WindowLayoutStore};
@@ -76,29 +79,31 @@ impl LaunchEnvironment {
     }
 }
 
-/// Single-instance ownership and UI command channels for one desktop process.
-struct DesktopInstance {
-    guard: Option<InstanceGuard>,
+/// Desktop startup state retained after single-instance launch resolution.
+struct DesktopStartup {
+    primary: Option<PrimaryInstance>,
     quitting: Arc<AtomicBool>,
-    tray_tx: async_channel::Sender<TrayCommand>,
-    tray_rx: async_channel::Receiver<TrayCommand>,
+    command_tx: async_channel::Sender<AppCommand>,
+    command_rx: async_channel::Receiver<AppCommand>,
 }
 
-impl DesktopInstance {
-    fn claim() -> Option<Self> {
-        let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
+impl DesktopStartup {
+    /// Resolves whether this launch should start the desktop. Returns `None`
+    /// when activation was handled elsewhere or another instance is transitioning.
+    fn resolve() -> Option<Self> {
+        let (command_tx, command_rx) = async_channel::unbounded::<AppCommand>();
         let quitting = Arc::new(AtomicBool::new(false));
         let launch_environment = LaunchEnvironment::detect();
-        let guard = match claim_single_instance(tray_tx.clone(), quitting.clone()) {
-            Ok(Claim::Primary(guard)) => {
+        let primary = match resolve_instance_launch(command_tx.clone(), quitting.clone()) {
+            LaunchDecision::Primary(instance) => {
                 tracing::info!(
                     xdg_activation_token = launch_environment.xdg_activation_token,
                     desktop_startup_id = launch_environment.desktop_startup_id,
-                    "desktop primary instance claimed"
+                    "desktop primary instance ready"
                 );
-                Some(guard)
+                Some(instance)
             }
-            Ok(Claim::Existing) => {
+            LaunchDecision::Forwarded => {
                 tracing::info!(
                     xdg_activation_token = launch_environment.xdg_activation_token,
                     desktop_startup_id = launch_environment.desktop_startup_id,
@@ -106,14 +111,14 @@ impl DesktopInstance {
                 );
                 return None;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            LaunchDecision::ExistingTransitioning(error) => {
                 tracing::warn!(
                     error = %error,
                     "existing instance is still transitioning; skipping duplicate launch"
                 );
                 return None;
             }
-            Err(error) => {
+            LaunchDecision::Uncoordinated(error) => {
                 tracing::warn!(
                     error = %error,
                     "single-instance socket unavailable; continuing without it"
@@ -122,10 +127,10 @@ impl DesktopInstance {
             }
         };
         Some(Self {
-            guard,
+            primary,
             quitting,
-            tray_tx,
-            tray_rx,
+            command_tx,
+            command_rx,
         })
     }
 }
@@ -160,17 +165,17 @@ impl DesktopDependencies {
 /// Primary desktop process ready to enter the GPUI event loop.
 struct DesktopApplication {
     options: RunOptions,
-    instance: DesktopInstance,
+    startup: DesktopStartup,
     dependencies: DesktopDependencies,
     quit_started: Arc<Mutex<Option<Instant>>>,
 }
 
 impl DesktopApplication {
     fn prepare(options: RunOptions) -> Option<Self> {
-        let instance = DesktopInstance::claim()?;
+        let startup = DesktopStartup::resolve()?;
         Some(Self {
             options,
-            instance,
+            startup,
             dependencies: DesktopDependencies::load(),
             quit_started: Arc::new(Mutex::new(None)),
         })
@@ -200,16 +205,16 @@ impl DesktopApplication {
 
         let DesktopApplication {
             options,
-            instance,
+            startup,
             dependencies,
             quit_started,
         } = self;
-        let DesktopInstance {
-            guard,
+        let DesktopStartup {
+            primary,
             quitting,
-            tray_tx,
-            tray_rx,
-        } = instance;
+            command_tx,
+            command_rx,
+        } = startup;
         let runtime = dependencies.services.runtime.clone();
         let app = cx.new(|cx| {
             QqMusicApp::new(
@@ -227,29 +232,29 @@ impl DesktopApplication {
         ));
         let lifecycle = Rc::new(Lifecycle::new(
             quitting.clone(),
-            guard,
+            primary,
             window_manager.clone(),
             quit_started,
         ));
 
         lifecycle.observe_window_closed(app.clone(), cx);
-        spawn_tray_service(tray_tx, quitting);
+        spawn_tray_service(command_tx, quitting);
         if !options.start_hidden {
             window_manager.open_initial(app.clone(), options.open_login_on_start, cx);
         }
-        spawn_command_loop(tray_rx, app, lifecycle, cx);
+        spawn_command_loop(command_rx, app, lifecycle, cx);
     }
 }
 
 fn spawn_command_loop(
-    tray_rx: async_channel::Receiver<TrayCommand>,
+    command_rx: async_channel::Receiver<AppCommand>,
     app: Entity<QqMusicApp>,
     lifecycle: Rc<Lifecycle>,
     cx: &mut App,
 ) {
     cx.spawn(async move |cx| {
-        while let Ok(command) = tray_rx.recv().await {
-            let quit_requested = matches!(&command, TrayCommand::Quit);
+        while let Ok(command) = command_rx.recv().await {
+            let quit_requested = matches!(&command, AppCommand::Quit);
             cx.update(|cx| lifecycle.handle_command(app.clone(), command, cx));
             if quit_requested {
                 break;

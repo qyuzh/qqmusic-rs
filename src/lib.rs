@@ -18,6 +18,8 @@ pub mod session;
 pub mod session_supervisor;
 
 #[cfg(feature = "desktop")]
+pub mod app_command;
+#[cfg(feature = "desktop")]
 pub mod bootstrap;
 #[cfg(feature = "desktop")]
 pub mod single_instance;

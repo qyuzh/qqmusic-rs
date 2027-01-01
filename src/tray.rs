@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context as _, Result, ensure};
 use image::GenericImageView as _;
 use ksni::{Icon, MenuItem, Orientation, Tray, TrayMethods, menu::StandardItem};
+
+use crate::app_command::AppCommand;
 
 #[cfg(target_os = "linux")]
 use x11rb::{
@@ -16,28 +17,14 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-#[derive(Debug)]
-pub enum TrayCommand {
-    ShowWindow {
-        /// Optional one-shot acknowledgement sent after the UI has shown and
-        /// activated the main window. Single-instance wake requests use this
-        /// to avoid reporting success before the window actually exists.
-        acknowledged: Option<SyncSender<()>>,
-    },
-    TogglePlayback,
-    PreviousTrack,
-    NextTrack,
-    Quit,
-}
-
 struct QqMusicTray {
-    command_tx: async_channel::Sender<TrayCommand>,
+    command_tx: async_channel::Sender<AppCommand>,
     quitting: Arc<AtomicBool>,
     startup_notifications: Option<StartupNotificationCompleter>,
 }
 
 impl QqMusicTray {
-    fn send(&self, command: TrayCommand) {
+    fn send(&self, command: AppCommand) {
         let _ = self.command_tx.try_send(command);
     }
 
@@ -113,7 +100,7 @@ impl Tray for QqMusicTray {
                 label: "显示主窗口".into(),
                 activate: Box::new(|tray: &mut Self, token| {
                     tray.complete_activation_token(token);
-                    tray.send(TrayCommand::ShowWindow { acknowledged: None })
+                    tray.send(AppCommand::ShowWindow { acknowledged: None })
                 }),
                 ..Default::default()
             }
@@ -122,7 +109,7 @@ impl Tray for QqMusicTray {
                 label: "播放 / 暂停".into(),
                 activate: Box::new(|tray: &mut Self, token| {
                     tray.complete_activation_token(token);
-                    tray.send(TrayCommand::TogglePlayback);
+                    tray.send(AppCommand::TogglePlayback);
                 }),
                 ..Default::default()
             }
@@ -131,7 +118,7 @@ impl Tray for QqMusicTray {
                 label: "上一首".into(),
                 activate: Box::new(|tray: &mut Self, token| {
                     tray.complete_activation_token(token);
-                    tray.send(TrayCommand::PreviousTrack);
+                    tray.send(AppCommand::PreviousTrack);
                 }),
                 ..Default::default()
             }
@@ -140,7 +127,7 @@ impl Tray for QqMusicTray {
                 label: "下一首".into(),
                 activate: Box::new(|tray: &mut Self, token| {
                     tray.complete_activation_token(token);
-                    tray.send(TrayCommand::NextTrack);
+                    tray.send(AppCommand::NextTrack);
                 }),
                 ..Default::default()
             }
@@ -153,7 +140,7 @@ impl Tray for QqMusicTray {
                     move |tray: &mut Self, token| {
                         tray.complete_activation_token(token);
                         quitting.store(true, Ordering::SeqCst);
-                        tray.send(TrayCommand::Quit);
+                        tray.send(AppCommand::Quit);
                     }
                 }),
                 ..Default::default()
@@ -174,7 +161,7 @@ impl Tray for QqMusicTray {
 /// Start the Linux StatusNotifierItem service on a dedicated Tokio thread.
 /// Failure is non-fatal: the app still runs normally if no tray host exists.
 pub fn spawn_tray_service(
-    command_tx: async_channel::Sender<TrayCommand>,
+    command_tx: async_channel::Sender<AppCommand>,
     quitting: Arc<AtomicBool>,
 ) {
     let spawn_result = std::thread::Builder::new()

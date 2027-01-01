@@ -5,17 +5,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::app_command::AppCommand;
 use crate::gpui::{App, Entity};
-use crate::single_instance::InstanceGuard;
-use crate::tray::TrayCommand;
+use crate::single_instance::PrimaryInstance;
 use crate::ui::QqMusicApp;
 
 use super::window::WindowManager;
 
-/// Coordinates tray commands, single-instance handoff and orderly process shutdown.
+/// Coordinates application commands, single-instance lifetime and orderly process shutdown.
 pub(super) struct Lifecycle {
     quitting: Arc<AtomicBool>,
-    instance_guard: RefCell<Option<InstanceGuard>>,
+    primary: RefCell<Option<PrimaryInstance>>,
     window_manager: Rc<WindowManager>,
     quit_started: Arc<Mutex<Option<Instant>>>,
 }
@@ -23,13 +23,13 @@ pub(super) struct Lifecycle {
 impl Lifecycle {
     pub(super) fn new(
         quitting: Arc<AtomicBool>,
-        instance_guard: Option<InstanceGuard>,
+        primary: Option<PrimaryInstance>,
         window_manager: Rc<WindowManager>,
         quit_started: Arc<Mutex<Option<Instant>>>,
     ) -> Self {
         Self {
             quitting,
-            instance_guard: RefCell::new(instance_guard),
+            primary: RefCell::new(primary),
             window_manager,
             quit_started,
         }
@@ -42,23 +42,23 @@ impl Lifecycle {
     pub(super) fn handle_command(
         &self,
         app: Entity<QqMusicApp>,
-        command: TrayCommand,
+        command: AppCommand,
         cx: &mut App,
     ) {
         match command {
-            TrayCommand::ShowWindow { acknowledged } => {
+            AppCommand::ShowWindow { acknowledged } => {
                 self.window_manager.show(app, acknowledged, cx);
             }
-            TrayCommand::TogglePlayback => {
+            AppCommand::TogglePlayback => {
                 app.update(cx, |app, cx| app.toggle_playback(cx));
             }
-            TrayCommand::PreviousTrack => {
+            AppCommand::PreviousTrack => {
                 app.update(cx, |app, cx| app.play_previous(cx));
             }
-            TrayCommand::NextTrack => {
+            AppCommand::NextTrack => {
                 app.update(cx, |app, cx| app.play_next(cx));
             }
-            TrayCommand::Quit => self.quit(&app, cx),
+            AppCommand::Quit => self.quit(&app, cx),
         }
     }
 
@@ -69,8 +69,8 @@ impl Lifecycle {
         }
         tracing::info!("quit requested; stopping single-instance listener");
         self.quitting.store(true, Ordering::SeqCst);
-        if let Some(guard) = self.instance_guard.borrow_mut().as_mut() {
-            guard.shutdown();
+        if let Some(primary) = self.primary.borrow_mut().as_mut() {
+            primary.shutdown();
         }
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,

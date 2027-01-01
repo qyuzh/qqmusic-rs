@@ -1,16 +1,27 @@
-use crate::tray::TrayCommand;
+use std::io;
 
-/// Outcome of trying to acquire single-instance ownership for this process.
+use crate::app_command::AppCommand;
+
+/// Result of resolving how a desktop launch participates in the single-instance
+/// lifecycle.
 ///
-/// `Primary` means this process owns the instance lock and must keep its
-/// [`InstanceGuard`] alive for the lifetime of the desktop process. `Existing`
-/// means a live primary accepted the activation request; the current process
-/// should exit instead of starting a second UI.
-pub enum Claim {
-    /// This process became the single primary instance.
-    Primary(InstanceGuard),
-    /// An existing primary instance was notified and activated.
-    Existing,
+/// `Primary` transfers ownership of the running primary service to bootstrap.
+/// `Forwarded` and `ExistingTransitioning` mean this process must exit; only an
+/// `Uncoordinated` launch continues without single-instance protection.
+pub enum LaunchDecision {
+    /// This process owns the desktop and must keep the primary service alive.
+    Primary(PrimaryInstance),
+    /// An existing primary acknowledged activation; this launch must exit.
+    Forwarded,
+    /// An existing primary did not become ready before the retry deadline.
+    ExistingTransitioning(io::Error),
+    /// Single-instance coordination failed; the desktop may run without it.
+    Uncoordinated(io::Error),
+}
+
+enum LaunchResolution {
+    Primary(PrimaryInstance),
+    Forwarded,
 }
 
 #[cfg(unix)]
@@ -26,11 +37,11 @@ mod platform {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use super::Claim;
-    use crate::tray::TrayCommand;
+    use super::{LaunchDecision, LaunchResolution};
+    use crate::app_command::AppCommand;
 
-    const CLAIM_RETRY_DELAY: Duration = Duration::from_millis(25);
-    const CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+    const RESOLVE_RETRY_DELAY: Duration = Duration::from_millis(25);
+    const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
     const LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(20);
     const CONNECTION_TIMEOUT: Duration = Duration::from_millis(500);
     const SHOW_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -41,7 +52,9 @@ mod platform {
     // happened before this delay.
     const FORWARD_EXIT_GRACE: Duration = Duration::from_millis(100);
 
-    pub struct InstanceGuard {
+    /// Running primary-instance service that owns the lock, socket listener and
+    /// shutdown lifecycle until dropped or explicitly shut down.
+    pub struct PrimaryInstance {
         socket_path: PathBuf,
         // Held for the lifetime of the primary instance. The kernel releases
         // it automatically on crash, while graceful shutdown releases it only
@@ -51,7 +64,7 @@ mod platform {
         thread: Option<JoinHandle<()>>,
     }
 
-    impl InstanceGuard {
+    impl PrimaryInstance {
         /// Stops accepting wake requests, removes the socket and releases the
         /// primary-instance lock so a successor can take over immediately.
         pub fn shutdown(&mut self) {
@@ -78,37 +91,41 @@ mod platform {
         }
     }
 
-    impl Drop for InstanceGuard {
+    impl Drop for PrimaryInstance {
         fn drop(&mut self) {
             self.shutdown();
         }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum WakeOutcome {
+    enum ActivationOutcome {
         Activated,
-        Retry,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum ProbeResult {
         Absent,
-        Live,
-        Transitioning,
+        Busy,
     }
 
-    pub fn claim(
-        command_tx: async_channel::Sender<TrayCommand>,
+    /// Resolves this launch as primary ownership, forwarded activation, or a
+    /// coordination failure that bootstrap may choose to continue without.
+    pub fn resolve_launch(
+        app_tx: async_channel::Sender<AppCommand>,
         quitting: Arc<AtomicBool>,
-    ) -> io::Result<Claim> {
-        claim_at(socket_path()?, command_tx, quitting)
+    ) -> LaunchDecision {
+        let resolution = socket_path().and_then(|path| resolve_launch_at(path, app_tx, quitting));
+        match resolution {
+            Ok(LaunchResolution::Primary(instance)) => LaunchDecision::Primary(instance),
+            Ok(LaunchResolution::Forwarded) => LaunchDecision::Forwarded,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                LaunchDecision::ExistingTransitioning(error)
+            }
+            Err(error) => LaunchDecision::Uncoordinated(error),
+        }
     }
 
-    fn claim_at(
+    fn resolve_launch_at(
         socket_path: PathBuf,
-        command_tx: async_channel::Sender<TrayCommand>,
+        app_tx: async_channel::Sender<AppCommand>,
         quitting: Arc<AtomicBool>,
-    ) -> io::Result<Claim> {
+    ) -> io::Result<LaunchResolution> {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -120,31 +137,39 @@ mod platform {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        let deadline = Instant::now() + CLAIM_TIMEOUT;
+        let deadline = Instant::now() + RESOLVE_TIMEOUT;
 
         loop {
-            let issue = match probe_listener(&socket_path)? {
-                ProbeResult::Live => match notify_existing(&socket_path) {
-                    Ok(WakeOutcome::Activated) => {
-                        thread::sleep(FORWARD_EXIT_GRACE);
-                        return Ok(Claim::Existing);
-                    }
-                    Ok(WakeOutcome::Retry) => "existing instance was still transitioning".into(),
-                    Err(error) => error.to_string(),
-                },
-                ProbeResult::Transitioning => {
+            // `SHOW` also acts as the liveness probe: an absent listener lets
+            // us try the lock, while a busy one is retried until the deadline.
+            let issue: String = match activate_existing(&socket_path)? {
+                ActivationOutcome::Activated => {
+                    thread::sleep(FORWARD_EXIT_GRACE);
+                    return Ok(LaunchResolution::Forwarded);
+                }
+                ActivationOutcome::Busy => {
                     "existing instance was still starting or shutting down".into()
                 }
-                ProbeResult::Absent => match lock_file.try_lock() {
+                ActivationOutcome::Absent => match lock_file.try_lock() {
                     Ok(()) => {
-                        // A legacy build may still own the socket without using
-                        // our lock file. Re-check before replacing the pathname.
-                        if probe_listener(&socket_path)? == ProbeResult::Absent {
-                            let guard = bind_primary(socket_path, lock_file, command_tx, quitting)?;
-                            return Ok(Claim::Primary(guard));
+                        // Another process may have bound the socket without
+                        // taking our lock, so activate it once more before
+                        // replacing the pathname.
+                        match activate_existing(&socket_path)? {
+                            ActivationOutcome::Absent => {
+                                let guard = bind_primary(socket_path, lock_file, app_tx, quitting)?;
+                                return Ok(LaunchResolution::Primary(guard));
+                            }
+                            ActivationOutcome::Activated => {
+                                lock_file.unlock()?;
+                                thread::sleep(FORWARD_EXIT_GRACE);
+                                return Ok(LaunchResolution::Forwarded);
+                            }
+                            ActivationOutcome::Busy => {
+                                lock_file.unlock()?;
+                                "existing instance was still starting or shutting down".into()
+                            }
                         }
-                        lock_file.unlock()?;
-                        "a live instance owns the socket".into()
                     }
                     Err(TryLockError::WouldBlock) => {
                         "primary instance is starting or shutting down".into()
@@ -159,53 +184,16 @@ mod platform {
                     format!("existing instance did not become ready: {issue}"),
                 ));
             }
-            thread::sleep(CLAIM_RETRY_DELAY);
-        }
-    }
-
-    fn probe_listener(socket_path: &Path) -> io::Result<ProbeResult> {
-        let mut stream = match UnixStream::connect(socket_path) {
-            Ok(stream) => stream,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Ok(ProbeResult::Absent);
-            }
-            Err(error) => return Err(error),
-        };
-        stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
-        stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
-        stream.write_all(b"PING\n")?;
-        stream.shutdown(Shutdown::Write)?;
-
-        let mut response = String::new();
-        match stream.read_to_string(&mut response) {
-            Ok(_) if response.trim() == "OK" => Ok(ProbeResult::Live),
-            Ok(_) => Ok(ProbeResult::Transitioning),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                Ok(ProbeResult::Transitioning)
-            }
-            Err(error) => Err(error),
+            thread::sleep(RESOLVE_RETRY_DELAY);
         }
     }
 
     fn bind_primary(
         socket_path: PathBuf,
         lock_file: File,
-        command_tx: async_channel::Sender<TrayCommand>,
+        app_tx: async_channel::Sender<AppCommand>,
         quitting: Arc<AtomicBool>,
-    ) -> io::Result<InstanceGuard> {
+    ) -> io::Result<PrimaryInstance> {
         // The lock proves no live primary owns this path. Any socket left here
         // is therefore stale (for example after a crash) and can be replaced.
         match fs::remove_file(&socket_path) {
@@ -220,7 +208,7 @@ mod platform {
         let thread_stop = stop.clone();
         let thread = match thread::Builder::new()
             .name("qqmusic-single-instance".into())
-            .spawn(move || listen_loop(listener, command_tx, quitting, thread_stop))
+            .spawn(move || listen_loop(listener, app_tx, quitting, thread_stop))
         {
             Ok(thread) => thread,
             Err(error) => {
@@ -229,7 +217,7 @@ mod platform {
             }
         };
 
-        Ok(InstanceGuard {
+        Ok(PrimaryInstance {
             socket_path,
             lock_file: Some(lock_file),
             stop,
@@ -239,14 +227,14 @@ mod platform {
 
     fn listen_loop(
         listener: UnixListener,
-        command_tx: async_channel::Sender<TrayCommand>,
+        app_tx: async_channel::Sender<AppCommand>,
         quitting: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
     ) {
         while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    handle_connection(stream, &command_tx, &quitting, &stop);
+                    handle_connection(stream, &app_tx, &quitting, &stop);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(LISTENER_POLL_INTERVAL);
@@ -262,7 +250,7 @@ mod platform {
 
     fn handle_connection(
         mut stream: UnixStream,
-        command_tx: &async_channel::Sender<TrayCommand>,
+        app_tx: &async_channel::Sender<AppCommand>,
         quitting: &AtomicBool,
         stop: &AtomicBool,
     ) {
@@ -281,8 +269,8 @@ mod platform {
             match command.trim() {
                 "SHOW" => {
                     let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-                    if command_tx
-                        .try_send(TrayCommand::ShowWindow {
+                    if app_tx
+                        .try_send(AppCommand::ShowWindow {
                             acknowledged: Some(ack_tx),
                         })
                         .is_ok()
@@ -298,7 +286,7 @@ mod platform {
                 "PING" => b"OK\n".as_slice(),
                 "QUIT" => {
                     quitting.store(true, Ordering::SeqCst);
-                    let _ = command_tx.try_send(TrayCommand::Quit);
+                    let _ = app_tx.try_send(AppCommand::Quit);
                     b"OK\n".as_slice()
                 }
                 _ => b"ERR\n".as_slice(),
@@ -307,7 +295,7 @@ mod platform {
         let _ = stream.write_all(response);
     }
 
-    fn notify_existing(socket_path: &Path) -> io::Result<WakeOutcome> {
+    fn activate_existing(socket_path: &Path) -> io::Result<ActivationOutcome> {
         let mut stream = match UnixStream::connect(socket_path) {
             Ok(stream) => stream,
             Err(error)
@@ -316,7 +304,7 @@ mod platform {
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                return Ok(WakeOutcome::Retry);
+                return Ok(ActivationOutcome::Absent);
             }
             Err(error) => return Err(error),
         };
@@ -328,8 +316,8 @@ mod platform {
         let mut response = String::new();
         match stream.read_to_string(&mut response) {
             Ok(_) => match response.trim() {
-                "OK" => Ok(WakeOutcome::Activated),
-                "" | "RETRY" => Ok(WakeOutcome::Retry),
+                "OK" => Ok(ActivationOutcome::Activated),
+                "" | "RETRY" => Ok(ActivationOutcome::Busy),
                 other => Err(io::Error::other(format!(
                     "existing instance returned an unexpected response: {other:?}"
                 ))),
@@ -343,7 +331,7 @@ mod platform {
                         | io::ErrorKind::WouldBlock
                 ) =>
             {
-                Ok(WakeOutcome::Retry)
+                Ok(ActivationOutcome::Busy)
             }
             Err(error) => Err(error),
         }
@@ -360,7 +348,7 @@ mod platform {
     mod tests {
         use super::*;
 
-        fn wait_for_command(receiver: &async_channel::Receiver<TrayCommand>) -> TrayCommand {
+        fn wait_for_command(receiver: &async_channel::Receiver<AppCommand>) -> AppCommand {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 match receiver.try_recv() {
@@ -373,9 +361,9 @@ mod platform {
             }
         }
 
-        fn acknowledge_show(command: TrayCommand) {
+        fn acknowledge_show(command: AppCommand) {
             match command {
-                TrayCommand::ShowWindow {
+                AppCommand::ShowWindow {
                     acknowledged: Some(acknowledged),
                 } => acknowledged.send(()).unwrap(),
                 other => panic!("expected ShowWindow with acknowledgement, got {other:?}"),
@@ -386,19 +374,19 @@ mod platform {
         fn explicit_shutdown_releases_socket_without_clobbering_new_instance() {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("instance.sock");
-            let (command_tx, command_rx) = async_channel::unbounded();
+            let (app_tx, app_rx) = async_channel::unbounded();
             let quitting = Arc::new(AtomicBool::new(false));
 
-            let Claim::Primary(mut old) =
-                claim_at(path.clone(), command_tx.clone(), quitting.clone()).unwrap()
+            let LaunchResolution::Primary(mut old) =
+                resolve_launch_at(path.clone(), app_tx.clone(), quitting.clone()).unwrap()
             else {
-                panic!("first claim should be primary");
+                panic!("first launch should become primary");
             };
             old.shutdown();
             assert!(!path.exists());
 
-            let Claim::Primary(new) =
-                claim_at(path.clone(), command_tx.clone(), quitting.clone()).unwrap()
+            let LaunchResolution::Primary(new) =
+                resolve_launch_at(path.clone(), app_tx.clone(), quitting.clone()).unwrap()
             else {
                 panic!("restarted instance should become primary immediately");
             };
@@ -406,20 +394,20 @@ mod platform {
             assert!(path.exists(), "old guard must not remove the new socket");
 
             let (result_tx, result_rx) = mpsc::channel();
-            let claim_path = path.clone();
-            let claim_tx = command_tx;
-            let claim_quitting = quitting;
-            let claimant = thread::spawn(move || {
-                let result = claim_at(claim_path, claim_tx, claim_quitting);
+            let resolve_path = path.clone();
+            let resolve_tx = app_tx;
+            let resolve_quitting = quitting;
+            let launcher = thread::spawn(move || {
+                let result = resolve_launch_at(resolve_path, resolve_tx, resolve_quitting);
                 result_tx.send(result).unwrap();
             });
-            acknowledge_show(wait_for_command(&command_rx));
-            let claim = result_rx
+            acknowledge_show(wait_for_command(&app_rx));
+            let role = result_rx
                 .recv_timeout(Duration::from_secs(3))
-                .expect("second claim should complete")
+                .expect("second launch should resolve")
                 .unwrap();
-            assert!(matches!(claim, Claim::Existing));
-            claimant.join().unwrap();
+            assert!(matches!(role, LaunchResolution::Forwarded));
+            launcher.join().unwrap();
 
             drop(new);
             assert!(!path.exists());
@@ -429,13 +417,13 @@ mod platform {
         fn quit_request_immediately_marks_instance_as_shutting_down() {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("instance.sock");
-            let (command_tx, command_rx) = async_channel::unbounded();
+            let (app_tx, app_rx) = async_channel::unbounded();
             let quitting = Arc::new(AtomicBool::new(false));
 
-            let Claim::Primary(mut guard) =
-                claim_at(path.clone(), command_tx, quitting.clone()).unwrap()
+            let LaunchResolution::Primary(mut guard) =
+                resolve_launch_at(path.clone(), app_tx, quitting.clone()).unwrap()
             else {
-                panic!("first claim should be primary");
+                panic!("first launch should become primary");
             };
 
             let mut stream = UnixStream::connect(&path).unwrap();
@@ -445,8 +433,8 @@ mod platform {
             stream.read_to_string(&mut response).unwrap();
             assert_eq!(response, "OK\n");
             assert!(quitting.load(Ordering::SeqCst));
-            assert!(matches!(wait_for_command(&command_rx), TrayCommand::Quit));
-            assert_eq!(notify_existing(&path).unwrap(), WakeOutcome::Retry);
+            assert!(matches!(wait_for_command(&app_rx), AppCommand::Quit));
+            assert_eq!(activate_existing(&path).unwrap(), ActivationOutcome::Busy);
 
             guard.shutdown();
             assert!(!path.exists());
@@ -456,21 +444,22 @@ mod platform {
         fn activation_reply_waits_for_ui_acknowledgement() {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("instance.sock");
-            let (command_tx, command_rx) = async_channel::unbounded();
+            let (app_tx, app_rx) = async_channel::unbounded();
             let quitting = Arc::new(AtomicBool::new(false));
 
-            let Claim::Primary(_guard) = claim_at(path.clone(), command_tx, quitting).unwrap()
+            let LaunchResolution::Primary(_guard) =
+                resolve_launch_at(path.clone(), app_tx, quitting).unwrap()
             else {
-                panic!("first claim should be primary");
+                panic!("first launch should become primary");
             };
 
             let (result_tx, result_rx) = mpsc::channel();
             let notify_path = path.clone();
             let notifier = thread::spawn(move || {
-                result_tx.send(notify_existing(&notify_path)).unwrap();
+                result_tx.send(activate_existing(&notify_path)).unwrap();
             });
 
-            let command = wait_for_command(&command_rx);
+            let command = wait_for_command(&app_rx);
             thread::sleep(Duration::from_millis(50));
             assert!(
                 matches!(result_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
@@ -481,7 +470,7 @@ mod platform {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("wake request should finish after acknowledgement")
                 .unwrap();
-            assert_eq!(outcome, WakeOutcome::Activated);
+            assert_eq!(outcome, ActivationOutcome::Activated);
             notifier.join().unwrap();
         }
 
@@ -493,9 +482,10 @@ mod platform {
             drop(stale);
             assert!(path.exists());
 
-            let (command_tx, command_rx) = async_channel::unbounded();
+            let (app_tx, app_rx) = async_channel::unbounded();
             let quitting = Arc::new(AtomicBool::new(false));
-            let Claim::Primary(mut guard) = claim_at(path.clone(), command_tx, quitting).unwrap()
+            let LaunchResolution::Primary(mut guard) =
+                resolve_launch_at(path.clone(), app_tx, quitting).unwrap()
             else {
                 panic!("stale socket should be replaced by a new primary");
             };
@@ -506,7 +496,7 @@ mod platform {
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
             assert_eq!(response, "OK\n");
-            assert!(command_rx.try_recv().is_err());
+            assert!(app_rx.try_recv().is_err());
             guard.shutdown();
         }
 
@@ -514,24 +504,24 @@ mod platform {
         fn immediate_restart_waits_for_old_primary_and_keeps_new_socket() {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("instance.sock");
-            let (command_tx, command_rx) = async_channel::unbounded();
+            let (app_tx, app_rx) = async_channel::unbounded();
             let old_quitting = Arc::new(AtomicBool::new(false));
 
-            let Claim::Primary(mut old) =
-                claim_at(path.clone(), command_tx, old_quitting.clone()).unwrap()
+            let LaunchResolution::Primary(mut old) =
+                resolve_launch_at(path.clone(), app_tx, old_quitting.clone()).unwrap()
             else {
-                panic!("first claim should be primary");
+                panic!("first launch should become primary");
             };
 
             // Simulate the tray quit callback marking the old process as
-            // quitting before the GPUI thread has processed TrayCommand::Quit.
+            // quitting before the GPUI thread has processed AppCommand::Quit.
             old_quitting.store(true, Ordering::SeqCst);
             let (result_tx, result_rx) = mpsc::channel();
-            let claim_path = path.clone();
+            let resolve_path = path.clone();
             let new_quitting = Arc::new(AtomicBool::new(false));
-            let claimant = thread::spawn(move || {
-                let (command_tx, _command_rx) = async_channel::unbounded();
-                let result = claim_at(claim_path, command_tx, new_quitting);
+            let launcher = thread::spawn(move || {
+                let (app_tx, _app_rx) = async_channel::unbounded();
+                let result = resolve_launch_at(resolve_path, app_tx, new_quitting);
                 result_tx.send(result).unwrap();
             });
 
@@ -542,11 +532,11 @@ mod platform {
             );
 
             old.shutdown();
-            let new_claim = result_rx
+            let new_role = result_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("restart should take over after old shutdown")
                 .unwrap();
-            let Claim::Primary(mut new) = new_claim else {
+            let LaunchResolution::Primary(mut new) = new_role else {
                 panic!("restart should become primary");
             };
             assert!(path.exists());
@@ -557,13 +547,13 @@ mod platform {
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
             assert_eq!(response, "OK\n");
-            assert!(command_rx.try_recv().is_err());
+            assert!(app_rx.try_recv().is_err());
 
             // Dropping the old guard after the successor has bound must be a no-op.
             drop(old);
             assert!(path.exists());
             new.shutdown();
-            claimant.join().unwrap();
+            launcher.join().unwrap();
         }
 
         #[test]
@@ -572,19 +562,17 @@ mod platform {
             let path = temp.path().join("instance.sock");
             let listener = UnixListener::bind(&path).unwrap();
             let server = thread::spawn(move || {
-                for expected in ["PING", "SHOW"] {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    let mut command = String::new();
-                    stream.read_to_string(&mut command).unwrap();
-                    assert_eq!(command.trim(), expected);
-                    stream.write_all(b"OK\n").unwrap();
-                }
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut command = String::new();
+                stream.read_to_string(&mut command).unwrap();
+                assert_eq!(command.trim(), "SHOW");
+                stream.write_all(b"OK\n").unwrap();
             });
 
-            let (command_tx, _command_rx) = async_channel::unbounded();
+            let (app_tx, _app_rx) = async_channel::unbounded();
             let quitting = Arc::new(AtomicBool::new(false));
-            let claim = claim_at(path.clone(), command_tx, quitting).unwrap();
-            assert!(matches!(claim, Claim::Existing));
+            let role = resolve_launch_at(path.clone(), app_tx, quitting).unwrap();
+            assert!(matches!(role, LaunchResolution::Forwarded));
             assert!(path.exists(), "legacy socket must stay untouched");
             server.join().unwrap();
         }
@@ -592,28 +580,33 @@ mod platform {
 }
 
 #[cfg(unix)]
-pub use platform::InstanceGuard;
+pub use platform::PrimaryInstance;
 
 #[cfg(not(unix))]
-pub struct InstanceGuard;
+/// Non-Unix placeholder for the primary-instance service.
+pub struct PrimaryInstance;
 
 #[cfg(not(unix))]
-impl InstanceGuard {
+impl PrimaryInstance {
     pub fn shutdown(&mut self) {}
 }
 
 #[cfg(unix)]
-pub fn claim(
-    command_tx: async_channel::Sender<TrayCommand>,
+/// Resolves whether this launch owns the desktop, forwards activation, or runs
+/// without single-instance coordination.
+pub fn resolve_launch(
+    app_tx: async_channel::Sender<AppCommand>,
     quitting: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<Claim> {
-    platform::claim(command_tx, quitting)
+) -> LaunchDecision {
+    platform::resolve_launch(app_tx, quitting)
 }
 
 #[cfg(not(unix))]
-pub fn claim(
-    _command_tx: async_channel::Sender<TrayCommand>,
+/// Resolves whether this launch owns the desktop, forwards activation, or runs
+/// without single-instance coordination.
+pub fn resolve_launch(
+    _app_tx: async_channel::Sender<AppCommand>,
     _quitting: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<Claim> {
-    Ok(Claim::Primary(InstanceGuard))
+) -> LaunchDecision {
+    LaunchDecision::Primary(PrimaryInstance)
 }
