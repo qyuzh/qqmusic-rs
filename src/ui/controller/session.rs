@@ -123,8 +123,12 @@ impl QqMusicApp {
 
     pub(in crate::ui) fn logout(&mut self, cx: &mut Context<Self>) {
         self.invalidate_login_attempt();
-        self.services.client.set_session(None);
-        let _ = self.services.session_store.clear();
+        self.error_message = self
+            .services
+            .session_manager
+            .clear()
+            .err()
+            .map(|error| format!("已退出登录，但清除本地会话失败：{error}"));
         self.session.account = None;
         self.library.playlists.clear();
         self.library.selected_playlist = None;
@@ -174,13 +178,17 @@ impl QqMusicApp {
         if generation != self.session.login_generation.load(Ordering::SeqCst) {
             return;
         }
-        let _ = self.services.session_store.save(&session);
-        self.services.client.set_session(Some(session.clone()));
+        let persistence_error = self
+            .services
+            .session_manager
+            .activate(session.clone())
+            .err();
         self.session.account = Some(account_profile_from_session(&session));
         self.session.login_visible = false;
         self.session.login_state = LoginState::Idle;
         self.session.qr_path = None;
-        self.error_message = None;
+        self.error_message =
+            persistence_error.map(|error| format!("已登录，但保存会话失败：{error}"));
         self.load_account_data();
         if matches!(self.navigation.route(), Route::Daily) {
             self.load_daily_recommendations(cx);
@@ -194,7 +202,7 @@ impl QqMusicApp {
     ) {
         match profile {
             Ok(profile) => {
-                if let Some(updated) = self.services.client.update_session(|session| {
+                if let Err(error) = self.services.session_manager.update_session(|session| {
                     if !profile.musicid.is_empty() && session.musicid != profile.musicid {
                         return;
                     }
@@ -205,7 +213,7 @@ impl QqMusicApp {
                         session.avatar_url = profile.avatar_url.clone();
                     }
                 }) {
-                    let _ = self.services.session_store.save(&updated);
+                    self.error_message = Some(format!("已更新账号信息，但保存会话失败：{error}"));
                 }
                 self.session.account = Some(profile);
             }

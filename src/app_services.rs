@@ -5,6 +5,7 @@ use tokio::runtime::Runtime;
 use crate::audio_cache::AudioCache;
 use crate::qqmusic::MusicClient;
 use crate::session::SessionStore;
+use crate::session_manager::SessionManager;
 use crate::session_supervisor::{SessionEvent, SessionSupervisor};
 use crate::track_audio::TrackAudioService;
 use crate::wechat_login::WechatLoginService;
@@ -16,7 +17,7 @@ pub struct AppServices {
     pub audio_cache: AudioCache,
     pub track_audio: TrackAudioService,
     pub wechat_login: WechatLoginService,
-    pub session_store: SessionStore,
+    pub session_manager: SessionManager,
     pub session_supervisor: SessionSupervisor,
     pub session_events: async_channel::Receiver<SessionEvent>,
 }
@@ -44,15 +45,16 @@ impl AppServices {
         });
         let track_audio = TrackAudioService::new(client.clone(), audio_cache.clone());
         let wechat_login = WechatLoginService::new(client.clone());
+        let session_manager = SessionManager::new(client.clone(), session_store);
         let (session_supervisor, session_events) =
-            SessionSupervisor::spawn(&runtime, client.clone(), session_store.clone());
+            SessionSupervisor::spawn(&runtime, session_manager.clone());
         Self {
             runtime,
             client,
             audio_cache,
             track_audio,
             wechat_login,
-            session_store,
+            session_manager,
             session_supervisor,
             session_events,
         }

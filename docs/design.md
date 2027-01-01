@@ -18,10 +18,11 @@
 ## 核心概念与职责
 
 - `bootstrap`：进程边界模块。`mod.rs` 负责入口调度、单实例启动结果解析和 `AppServices` 组装，`cli.rs` 解析启动模式，`diagnostics.rs` 承载冒烟/会话刷新入口，`window.rs` 管理主窗口与尺寸持久化，`lifecycle.rs` 统一处理应用命令、单实例生命周期和退出顺序。
-- `AppServices`：进程级服务容器。持有 Tokio runtime、`MusicClient`、`AudioCache`、`TrackAudioService`、`WechatLoginService`、`SessionStore`、`SessionSupervisor` 和服务事件接收端；生命周期长于任意主窗口，避免窗口重建时重复创建连接和后台任务。
+- `AppServices`：进程级服务容器。持有 Tokio runtime、`MusicClient`、`AudioCache`、`TrackAudioService`、`WechatLoginService`、`SessionManager`、`SessionSupervisor` 和服务事件接收端；生命周期长于任意主窗口，避免窗口重建时重复创建连接和后台任务。
 - `SessionSupervisor`：唯一的后台会话续期服务。定时检查会话、调用 refresh、比较替换当前会话、持久化轮换凭证，并通过 `SessionEvent` 报告 `Ready`、`Refreshed`、`RefreshFailed`。
 - `MusicClient`：QQ 音乐协议边界。封装 HTTP 客户端、Cookie Jar、会话读写、CGI 调用，以及搜索、登录、歌单、音源和歌词等领域方法；不依赖 GPUI。
 - `SessionStore`：会话持久化边界。读写 `session.json`，负责 Unix 私有权限和替换写文件，不负责登录流程或业务状态转换。
+- `SessionManager`：会话变更策略边界。统一处理登录激活、退出清理、资料更新和 refresh 提交：先更新 `MusicClient` 的原子内存会话以阻止迟到 refresh，再写入 `SessionStore`；持久化失败会向调用方报告，但不会把已生效的内存状态伪装成未发生。
 - `QqMusicApp`：GPUI 应用实体。持有 `window`、`navigation`、`search`、`library`、`album_views`、`artist_views`、`playback`、`cache`、`lyrics`、`session` 等根状态容器以及窗口绑定控件；构造时只恢复初始 UI 状态，通过 `AppServices` 响应用户操作，通过 `AppEvent`/`AudioEvent` 更新自己，不负责启动音频线程、事件桥或初始缓存刷新。
 - `UiRuntime`：UI 运行时装配边界。由 bootstrap 在应用启动时创建，负责建立 `AppEvent`/`AudioEvent` 通道、启动音频线程、把会话事件并入 `AppEvent`、启动同时消费两类事件的单一 GPUI 事件泵、初始化音量并触发首次缓存刷新；同时保留音频句柄和事件 task，退出时停止音频并取消事件泵。`UiRuntime` 由 `Lifecycle` 持有直到退出命令结束命令循环。
 - `PlaybackQueue`：播放队列纯状态机。负责当前下标、随机历史、手动上一首/下一首、自动推进、拖拽重排、下一首播放、移除和清空，不接触 GPUI、网络或磁盘。
@@ -40,12 +41,12 @@
 ## 依赖方向与 Feature 边界
 
 ```text
-bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic ──► transport / parsing
-     │             │                    │                 │
+bootstrap ──► AppServices ──► SessionSupervisor ──► SessionManager ──► MusicClient ──► qqmusic ──► transport / parsing
+     │             │                                      └────────────► SessionStore
      │             ├──────────────► TrackAudioService ──► MusicClient / AudioCache
      │             ├──────────────► WechatLoginService ─► MusicClient
-     │             ├──────────────► session              └──► Tokio runtime
-     │             └──────────────► async channels
+     │             ├──────────────► session
+     │             └──────────────► async channels / Tokio runtime
      ├──► ui ─────► AppServices / playback / audio / lyrics / session
      ├──► app_command ◄── tray / single_instance
      ├──► window_layout / user_history / persistence
@@ -87,7 +88,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 
 1. `WechatLoginService::start` 通过 `MusicClient::create_wechat_qr` 生成二维码并保存本地图片，返回持有协议光标的 `QrLoginAttempt`；控制器只收到本地图片路径并交给 GPUI 渲染。
 2. 控制器反复调用 `QrLoginAttempt::next_event`；服务内部处理等待间隔、首次 `Scanned` 上报、后续 `last=404` 光标，以及授权后的 code→session 交换，只返回 `Scanned`、`Exchanging`、`Confirmed`、`Expired` 或 `Cancelled`。
-3. `QrConfirmed` 将 session 保存到 `SessionStore`、写入 `MusicClient` 并更新账号显示，再加载用户信息和歌单。
+3. `QrConfirmed` 通过 `SessionManager::activate` 先安装内存 session 再持久化；持久化失败会作为提示显示，但当前进程仍可使用已登录会话。随后更新账号显示并加载用户信息和歌单。
 4. 每次打开/关闭/重生成二维码都会递增 `AtomicU64` generation 并中止上一条登录 task；旧轮询结果不能覆盖新的登录状态。
 
 不变量：二维码 uuid、code、musickey 和 refresh 凭证不进入日志；窗口销毁或登录浮层关闭不能把旧扫码结果写回当前会话。
@@ -96,8 +97,8 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 
 1. `SessionSupervisor` 在启动时检查当前会话，必要时先 refresh，再发送 `SessionEvent::Ready`。
 2. 服务每 5 分钟检查一次：有 `expires_at_ms` 且距到期不足 1 小时时续期；没有过期时间时每 6 小时尝试一次；失败后 30 分钟再试。
-3. refresh 同时尝试 Web 与 Android 线路；成功后使用 `MusicClient::replace_session_if_matches` 做凭据比较替换，确保迟到的响应不会覆盖退出登录或重新扫码产生的新会话。
-4. 监督器保存轮换后的 session 并发送 `Refreshed`；UI 只更新账号显示和错误状态，不自行写回会话。启动检查和显式 `refresh_now()` 的认证错误通过 `RefreshFailed` 通知 UI 重新登录；周期性检查失败会记录日志并按 30 分钟退避，后续 API 认证错误可再次触发即时续期。
+3. refresh 同时尝试 Web 与 Android 线路；`SessionManager::commit_refresh` 使用 `MusicClient::replace_session_if_matches` 做凭据比较替换，只有仍匹配时才持久化，确保迟到的响应不会覆盖退出登录或重新扫码产生的新会话。
+4. 监督器提交轮换后的 session 并发送 `Refreshed`；持久化失败会记录警告，但内存中的新凭据仍继续使用。UI 只更新账号显示和错误状态，不自行写回会话。启动检查和显式 `refresh_now()` 的认证错误通过 `RefreshFailed` 通知 UI 重新登录；周期性检查失败会记录日志并按 30 分钟退避，后续 API 认证错误可再次触发即时续期。
 
 不变量：自动续期只有一个后台所有者；会话替换必须基于旧凭据比较，不能在旧请求完成后无条件覆盖当前会话。
 
@@ -132,6 +133,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 - **UI 状态构造与运行时生命周期分离**：`QqMusicApp::new` 只恢复状态，`flush_state` 只保存状态；`UiRuntime::start` 显式启动音频线程、事件泵和首次缓存刷新，`UiRuntime::shutdown` 对称停止自己启动的资源。事件泵直接汇聚 `AppEvent` 与 `AudioEvent`，避免为同一 UI 线程再增加转发任务和中间队列；进程级 `SessionSupervisor` 由 `Lifecycle` 显式停止。
 - **单实例采用文件锁 + Socket 握手**：文件锁由内核在崩溃时自动释放，负责确定唯一的 Socket 所有者；Socket 只负责传递唤醒/退出命令和等待窗口激活确认。这样可以把“旧实例清理 Socket”和“新实例接管 Socket”串行化，避免退出后立即启动时出现误删 Socket 或转发进程过早退出。
 - **显式会话监督器 + 比较替换**：把 refresh 的定时、退避和持久化集中在一个所有者，避免 UI 和后台同时刷新；代价是增加命令/事件通道，需要用测试覆盖时序。
+- **会话变更统一归 `SessionManager`**：登录激活、退出、资料更新和 refresh 提交都遵循“先改内存、后写磁盘”的顺序；UI 与监督器不再分别协调 `MusicClient` 和 `SessionStore`，持久化错误也能返回调用方显示。
 - **本地文件会话存储（当前阶段）**：原型阶段使用 0600 权限的 JSON 文件，便于排查和跨平台；后续应迁移到系统钥匙串并收紧密码学边界。
 - **封面本地缓存**：GPUI 原生远端图片能力有限且不便控制网络边界，因此由 Rust 下载后渲染本地文件；代价是需要后续增加容量和失效策略。
 - **音频缓存与索引分离**：音频文件留在缓存目录，便于清理和迁移；小型索引放在配置目录，保存可读的曲目元数据、上限和固定状态。启动和进入缓存页时扫描校正，避免索引与文件漂移。

@@ -5,8 +5,9 @@ use async_channel::{Receiver, Sender};
 use tokio::runtime::Runtime;
 use tokio::time::Instant;
 
-use crate::qqmusic::{MusicClient, QqMusicError};
-use crate::session::{Session, SessionStore};
+use crate::qqmusic::QqMusicError;
+use crate::session::Session;
+use crate::session_manager::{RefreshCommit, SessionManager};
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -29,12 +30,11 @@ pub struct SessionSupervisor {
 impl SessionSupervisor {
     pub fn spawn(
         runtime: &Runtime,
-        client: MusicClient,
-        store: SessionStore,
+        session_manager: SessionManager,
     ) -> (Self, Receiver<SessionEvent>) {
         let (command_tx, command_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
-        runtime.spawn(run_supervisor(client, store, command_rx, event_tx));
+        runtime.spawn(run_supervisor(session_manager, command_rx, event_tx));
         (Self { command_tx }, event_rx)
     }
 
@@ -48,8 +48,7 @@ impl SessionSupervisor {
 }
 
 async fn run_supervisor(
-    client: MusicClient,
-    store: SessionStore,
+    session_manager: SessionManager,
     command_rx: Receiver<SessionCommand>,
     event_tx: Sender<SessionEvent>,
 ) {
@@ -59,11 +58,11 @@ async fn run_supervisor(
 
     // Run the startup check before announcing readiness, so the UI can load
     // profile/playlists with a refreshed key whenever renewal is needed.
-    if let Some(session) = client.session()
+    if let Some(session) = session_manager.session()
         && session.can_refresh()
         && session.is_expiring_within(3600)
     {
-        let _ = attempt_refresh(&client, &store, &event_tx, true, &session).await;
+        let _ = attempt_refresh(&session_manager, &event_tx, true, &session).await;
     }
     let _ = event_tx.send(SessionEvent::Ready).await;
 
@@ -77,7 +76,7 @@ async fn run_supervisor(
                 if now < retry_after {
                     continue;
                 }
-                let Some(session) = client.session() else {
+                let Some(session) = session_manager.session() else {
                     last_checked = now;
                     continue;
                 };
@@ -92,7 +91,7 @@ async fn run_supervisor(
                     continue;
                 }
                 last_checked = now;
-                if attempt_refresh(&client, &store, &event_tx, false, &session).await {
+                if attempt_refresh(&session_manager, &event_tx, false, &session).await {
                     retry_after = Instant::now();
                 } else {
                     retry_after = now + Duration::from_secs(30 * 60);
@@ -101,7 +100,7 @@ async fn run_supervisor(
             command = command_rx.recv() => {
                 match command {
                     Ok(SessionCommand::RefreshNow) => {
-                        let Some(session) = client.session() else {
+                        let Some(session) = session_manager.session() else {
                             let _ = event_tx.send(SessionEvent::RefreshFailed {
                                 message: "当前没有可续期的登录会话。".into(),
                                 needs_login: true,
@@ -115,7 +114,7 @@ async fn run_supervisor(
                             }).await;
                             continue;
                         }
-                        if attempt_refresh(&client, &store, &event_tx, true, &session).await {
+                        if attempt_refresh(&session_manager, &event_tx, true, &session).await {
                             let now = Instant::now();
                             last_checked = now;
                             retry_after = now;
@@ -131,23 +130,24 @@ async fn run_supervisor(
 }
 
 async fn attempt_refresh(
-    client: &MusicClient,
-    store: &SessionStore,
+    session_manager: &SessionManager,
     event_tx: &Sender<SessionEvent>,
     emit_failure: bool,
     session: &Session,
 ) -> bool {
-    match client.refresh_session(session).await {
+    match session_manager.refresh_session(session).await {
         Ok(Some(next)) => {
-            if !client.replace_session_if_matches(session, next.clone()) {
-                return false;
-            }
-            if let Err(error) = store.save(&next) {
-                tracing::warn!(error = %error, "failed to persist refreshed QQ Music session");
+            let event_session = next.clone();
+            match session_manager.commit_refresh(session, next) {
+                Ok(RefreshCommit::Applied) => {}
+                Ok(RefreshCommit::Stale) => return false,
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to persist refreshed QQ Music session");
+                }
             }
             let _ = event_tx
                 .send(SessionEvent::Refreshed {
-                    session: Box::new(next),
+                    session: Box::new(event_session),
                 })
                 .await;
             true
