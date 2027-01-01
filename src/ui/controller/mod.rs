@@ -80,6 +80,7 @@ impl QqMusicApp {
             error_message: None,
         }
     }
+
     pub(crate) fn bind_window(
         &mut self,
         window: &mut Window,
@@ -181,15 +182,18 @@ impl QqMusicApp {
         }
         cx.notify();
     }
+
     pub(super) fn open_right_panel(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
         self.window.right_panel_open = true;
         self.window.right_panel_tab = tab;
         cx.notify();
     }
+
     pub(super) fn close_right_panel(&mut self, cx: &mut Context<Self>) {
         self.window.right_panel_open = false;
         cx.notify();
     }
+
     pub(crate) fn prepare_for_quit(&self) {
         self.flush_playback_persistence();
         self.user_history_persistence

@@ -221,6 +221,7 @@ impl QqMusicApp {
             .child(account_card)
             .into_any_element()
     }
+
     pub(super) fn panel_item(
         &self,
         label: &'static str,
@@ -265,6 +266,7 @@ impl QqMusicApp {
             })
             .into_any_element()
     }
+
     pub(super) fn nav_item(
         &self,
         label: &'static str,

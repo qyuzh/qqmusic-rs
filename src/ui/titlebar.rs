@@ -65,6 +65,7 @@ impl QqMusicApp {
             )
             .into_any_element()
     }
+
     pub(super) fn titlebar_button(
         &self,
         id: &'static str,

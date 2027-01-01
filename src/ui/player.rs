@@ -48,6 +48,7 @@ impl QqMusicApp {
             .child(label)
             .into_any_element()
     }
+
     fn sync_playback_slider(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(slider) = self.window.playback_slider.as_ref() else {
             return;
