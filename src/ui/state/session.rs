@@ -13,6 +13,7 @@ pub(in crate::ui) struct SessionUiState {
     pub(in crate::ui) login_state: LoginState,
     pub(in crate::ui) qr_path: Option<PathBuf>,
     pub(in crate::ui) login_generation: Arc<AtomicU64>,
+    pub(in crate::ui) login_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Default for SessionUiState {
@@ -23,6 +24,7 @@ impl Default for SessionUiState {
             login_state: LoginState::Idle,
             qr_path: None,
             login_generation: Arc::new(AtomicU64::new(0)),
+            login_task: None,
         }
     }
 }

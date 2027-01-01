@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::qqmusic::PlaylistSummary;
+use crate::wechat_login::QrLoginEvent;
 
 impl QqMusicApp {
     pub(in crate::ui) fn trigger_session_refresh(&self) {
@@ -24,18 +25,18 @@ impl QqMusicApp {
     }
 
     pub(crate) fn open_wechat_login(&mut self, cx: &mut Context<Self>) {
-        let generation = self.session.login_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let generation_flag = self.session.login_generation.clone();
+        self.invalidate_login_attempt();
+        let generation = self.session.login_generation.load(Ordering::SeqCst);
         self.session.login_visible = true;
         self.session.login_state = LoginState::Preparing;
         self.session.qr_path = None;
         self.error_message = None;
 
-        let client = self.services.client.clone();
+        let login = self.services.wechat_login.clone();
         let tx = self.events_tx.clone();
-        self.services.runtime.spawn(async move {
-            let qr = match client.create_wechat_qr().await {
-                Ok(qr) => qr,
+        let task = self.services.runtime.spawn(async move {
+            let mut attempt = match login.start().await {
+                Ok(attempt) => attempt,
                 Err(error) => {
                     let _ = tx
                         .send(AppEvent::QrSignal {
@@ -46,126 +47,74 @@ impl QqMusicApp {
                     return;
                 }
             };
-            let qr_dir = dirs::cache_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("qqmusic-rs")
-                .join("qr");
-            if tokio::fs::create_dir_all(&qr_dir).await.is_err() {
-                let _ = tx
-                    .send(AppEvent::QrSignal {
-                        generation,
-                        signal: QrSignal::Failed(UiError {
-                            message: "无法创建二维码缓存目录。".into(),
-                            needs_login: false,
-                        }),
-                    })
-                    .await;
-                return;
-            }
-            let path = qr_dir.join(format!("wechat-{generation}.jpg"));
-            if let Err(error) = tokio::fs::write(&path, &qr.bytes).await {
-                let _ = tx
-                    .send(AppEvent::QrSignal {
-                        generation,
-                        signal: QrSignal::Failed(UiError {
-                            message: format!("保存二维码失败：{error}"),
-                            needs_login: false,
-                        }),
-                    })
-                    .await;
-                return;
-            }
+            let qr_path = attempt.qr_path().to_path_buf();
             if tx
-                .send(AppEvent::QrReady { generation, path })
+                .send(AppEvent::QrReady {
+                    generation,
+                    path: qr_path,
+                })
                 .await
                 .is_err()
             {
                 return;
             }
 
-            let mut scanned_reported = false;
-            let mut last_status = None;
-            while generation_flag.load(Ordering::SeqCst) == generation {
-                match client.poll_wechat_qr(&qr.uuid, last_status).await {
-                    Ok(QrPoll::Waiting) => {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                    }
-                    Ok(QrPoll::Scanned) => {
-                        // WeChat expects last=404 on follow-up polls so the
-                        // authorization can advance to 405 after confirmation.
-                        last_status = Some(404);
-                        if !scanned_reported {
-                            scanned_reported = true;
-                            let _ = tx
-                                .send(AppEvent::QrSignal {
-                                    generation,
-                                    signal: QrSignal::Scanned,
-                                })
-                                .await;
-                        }
-                    }
-                    Ok(QrPoll::Authorized(code)) => {
-                        let _ = tx
-                            .send(AppEvent::QrSignal {
-                                generation,
-                                signal: QrSignal::Exchanging,
-                            })
-                            .await;
-                        match client.exchange_wechat_code(&code).await {
-                            Ok(session) => {
-                                let _ = tx
-                                    .send(AppEvent::QrConfirmed {
-                                        generation,
-                                        session,
-                                    })
-                                    .await;
-                            }
-                            Err(error) => {
-                                let _ = tx
-                                    .send(AppEvent::QrSignal {
-                                        generation,
-                                        signal: QrSignal::Failed(UiError::from(error)),
-                                    })
-                                    .await;
-                            }
-                        }
-                        break;
-                    }
-                    Ok(QrPoll::Expired) => {
-                        let _ = tx
-                            .send(AppEvent::QrSignal {
-                                generation,
-                                signal: QrSignal::Expired,
-                            })
-                            .await;
-                        break;
-                    }
-                    Ok(QrPoll::Cancelled) => {
-                        let _ = tx
-                            .send(AppEvent::QrSignal {
-                                generation,
-                                signal: QrSignal::Cancelled,
-                            })
-                            .await;
-                        break;
-                    }
-                    Err(error) => {
-                        let _ = tx
-                            .send(AppEvent::QrSignal {
-                                generation,
-                                signal: QrSignal::Failed(UiError::from(error)),
-                            })
-                            .await;
-                        break;
-                    }
+            loop {
+                let (event, terminal) = match attempt.next_event().await {
+                    Ok(QrLoginEvent::Scanned) => (
+                        AppEvent::QrSignal {
+                            generation,
+                            signal: QrSignal::Scanned,
+                        },
+                        false,
+                    ),
+                    Ok(QrLoginEvent::Exchanging) => (
+                        AppEvent::QrSignal {
+                            generation,
+                            signal: QrSignal::Exchanging,
+                        },
+                        false,
+                    ),
+                    Ok(QrLoginEvent::Confirmed(session)) => (
+                        AppEvent::QrConfirmed {
+                            generation,
+                            session: *session,
+                        },
+                        true,
+                    ),
+                    Ok(QrLoginEvent::Expired) => (
+                        AppEvent::QrSignal {
+                            generation,
+                            signal: QrSignal::Expired,
+                        },
+                        true,
+                    ),
+                    Ok(QrLoginEvent::Cancelled) => (
+                        AppEvent::QrSignal {
+                            generation,
+                            signal: QrSignal::Cancelled,
+                        },
+                        true,
+                    ),
+                    Err(error) => (
+                        AppEvent::QrSignal {
+                            generation,
+                            signal: QrSignal::Failed(UiError::from(error)),
+                        },
+                        true,
+                    ),
+                };
+                if tx.send(event).await.is_err() || terminal {
+                    break;
                 }
             }
         });
+        self.session.login_task = Some(task);
         cx.notify();
     }
 
     pub(in crate::ui) fn close_login(&mut self, cx: &mut Context<Self>) {
-        self.session.login_generation.fetch_add(1, Ordering::SeqCst);
+        self.invalidate_login_attempt();
         self.session.login_visible = false;
         self.session.login_state = LoginState::Idle;
         self.session.qr_path = None;
@@ -173,7 +122,7 @@ impl QqMusicApp {
     }
 
     pub(in crate::ui) fn logout(&mut self, cx: &mut Context<Self>) {
-        self.session.login_generation.fetch_add(1, Ordering::SeqCst);
+        self.invalidate_login_attempt();
         self.services.client.set_session(None);
         let _ = self.services.session_store.clear();
         self.session.account = None;
@@ -184,6 +133,13 @@ impl QqMusicApp {
         self.library.daily.tracks.generation = self.library.daily.tracks.generation.wrapping_add(1);
         self.navigation.replace(Route::Search);
         cx.notify();
+    }
+
+    fn invalidate_login_attempt(&mut self) {
+        self.session.login_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(task) = self.session.login_task.take() {
+            task.abort();
+        }
     }
 }
 

@@ -17,6 +17,7 @@ pub mod qqmusic;
 pub mod session;
 pub mod session_supervisor;
 pub mod track_audio;
+pub mod wechat_login;
 
 #[cfg(feature = "desktop")]
 pub mod app_command;

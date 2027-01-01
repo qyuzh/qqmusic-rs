@@ -8,6 +8,7 @@ use crate::qqmusic::{
 use crate::session::{AccountProfile, Session};
 use crate::session_supervisor::SessionEvent;
 use crate::track_audio::{ResolvedAudio, TrackAudioError};
+use crate::wechat_login::WechatLoginError;
 
 #[derive(Debug, Clone)]
 pub(super) struct UiError {
@@ -53,6 +54,22 @@ impl From<TrackAudioError> for UiError {
         match error {
             TrackAudioError::QqMusic(error) => error.into(),
             TrackAudioError::Cache(error) => error.into(),
+        }
+    }
+}
+
+impl From<WechatLoginError> for UiError {
+    fn from(error: WechatLoginError) -> Self {
+        match error {
+            WechatLoginError::QqMusic(error) => error.into(),
+            WechatLoginError::CreateQrDirectory(_) => Self {
+                message: "无法创建二维码缓存目录。".into(),
+                needs_login: false,
+            },
+            WechatLoginError::SaveQrImage(error) => Self {
+                message: format!("保存二维码失败：{error}"),
+                needs_login: false,
+            },
         }
     }
 }

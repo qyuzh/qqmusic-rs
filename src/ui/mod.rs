@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use crate::gpui::prelude::*;
 use crate::gpui::{Context, IntoElement, Render, Window, div, px};
@@ -11,7 +10,7 @@ use crate::audio::{AudioCommand, AudioEvent};
 use crate::lyrics::parse_lrc;
 use crate::playback::PlaybackPersistence;
 use crate::qqmusic::{
-    Album, AlbumDetail, Artist, QrPoll, Quality, SingerDetail, Track, TrackPage, album_cover_url,
+    Album, AlbumDetail, Artist, Quality, SingerDetail, Track, TrackPage, album_cover_url,
 };
 use crate::session::AccountProfile;
 use crate::track_audio::ResolvedAudio;

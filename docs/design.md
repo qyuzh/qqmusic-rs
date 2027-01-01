@@ -18,7 +18,7 @@
 ## 核心概念与职责
 
 - `bootstrap`：进程边界模块。`mod.rs` 负责入口调度、单实例启动结果解析和 `AppServices` 组装，`cli.rs` 解析启动模式，`diagnostics.rs` 承载冒烟/会话刷新入口，`window.rs` 管理主窗口与尺寸持久化，`lifecycle.rs` 统一处理应用命令、单实例生命周期和退出顺序。
-- `AppServices`：进程级服务容器。持有 Tokio runtime、`MusicClient`、`AudioCache`、`TrackAudioService`、`SessionStore`、`SessionSupervisor` 和服务事件接收端；生命周期长于任意主窗口，避免窗口重建时重复创建连接和后台任务。
+- `AppServices`：进程级服务容器。持有 Tokio runtime、`MusicClient`、`AudioCache`、`TrackAudioService`、`WechatLoginService`、`SessionStore`、`SessionSupervisor` 和服务事件接收端；生命周期长于任意主窗口，避免窗口重建时重复创建连接和后台任务。
 - `SessionSupervisor`：唯一的后台会话续期服务。定时检查会话、调用 refresh、比较替换当前会话、持久化轮换凭证，并通过 `SessionEvent` 报告 `Ready`、`Refreshed`、`RefreshFailed`。
 - `MusicClient`：QQ 音乐协议边界。封装 HTTP 客户端、Cookie Jar、会话读写、CGI 调用，以及搜索、登录、歌单、音源和歌词等领域方法；不依赖 GPUI。
 - `SessionStore`：会话持久化边界。读写 `session.json`，负责 Unix 私有权限和替换写文件，不负责登录流程或业务状态转换。
@@ -29,6 +29,7 @@
 - `UserHistory` / `UserHistoryPersistence`：本地使用记录边界。保存去重且有上限的最近播放曲目和搜索历史到 `history.json`，使用后台串行写入；不保存登录凭证或播放队列。
 - `AudioCache`：本地音频缓存边界。管理 `audio/` 音频文件与 `cache.json` 元数据，负责预留唯一临时路径、原子提交/丢弃、完整性检查、LRU 清理、固定保留、离线查找和容量限制；`MusicClient` 只向调用方指定的临时路径下载，不决定最终缓存路径，也不负责播放解码。
 - `TrackAudioService`：音频获取策略边界。组合 `MusicClient` 的远端流解析/下载与 `AudioCache` 的本地选择，统一负责优先精确缓存、下载提交以及播放失败时回退任意缓存的规则；不处理 GPUI 状态、事件 generation 或缓存索引格式。
+- `WechatLoginService` / `QrLoginAttempt`：微信扫码登录流程边界。负责创建二维码、写入临时图片、维护 `last=404` 光标、轮询与间隔，以及用一次性 code 交换 session；只输出有意义的登录状态变化，不处理 GPUI 状态、generation 或账号页面刷新。
 - `persistence`：共享的普通 JSON 持久化工具。为窗口尺寸、播放快照、使用记录和缓存索引提供同步/异步原子读写；`SessionStore` 因需要私有权限和独立凭证规则而保留自己的写入实现。
 - `AudioHandle` / `AudioCommand` / `AudioEvent`：音频线程边界。UI 发送播放、暂停、切歌、跳转和音量命令，音频线程解码播放并回传进度、结束、错误和不可用事件。
 - `AppCommand` / `single_instance`：桌面适配边界。托盘和 Unix Socket 都把用户意图归一为 `AppCommand`，不直接依赖窗口或 UI 状态。`connect_or_create` 只在已有实例时返回 `ExistingInstance` 控制句柄，否则创建持有锁和监听线程的 `PrimaryInstance`；调用方通过 `ExistingInstance::show_window` 控制已有实例，或运行新建的主实例。
@@ -42,6 +43,7 @@
 bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic ──► transport / parsing
      │             │                    │                 │
      │             ├──────────────► TrackAudioService ──► MusicClient / AudioCache
+     │             ├──────────────► WechatLoginService ─► MusicClient
      │             ├──────────────► session              └──► Tokio runtime
      │             └──────────────► async channels
      ├──► ui ─────► AppServices / playback / audio / lyrics / session
@@ -83,10 +85,10 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 
 ### 微信登录与账号加载
 
-1. `ui/controller/session.rs` 通过 `MusicClient::create_wechat_qr` 生成二维码并保存本地图片，GPUI 只渲染本地文件。
-2. 会话控制器轮询扫码状态；`Scanned` 后带 `last=404` 继续轮询，授权成功后用一次性 code 换取 session。
+1. `WechatLoginService::start` 通过 `MusicClient::create_wechat_qr` 生成二维码并保存本地图片，返回持有协议光标的 `QrLoginAttempt`；控制器只收到本地图片路径并交给 GPUI 渲染。
+2. 控制器反复调用 `QrLoginAttempt::next_event`；服务内部处理等待间隔、首次 `Scanned` 上报、后续 `last=404` 光标，以及授权后的 code→session 交换，只返回 `Scanned`、`Exchanging`、`Confirmed`、`Expired` 或 `Cancelled`。
 3. `QrConfirmed` 将 session 保存到 `SessionStore`、写入 `MusicClient` 并更新账号显示，再加载用户信息和歌单。
-4. 每次打开/关闭/重生成二维码都会递增 `AtomicU64` generation；旧轮询结果不能覆盖新的登录状态。
+4. 每次打开/关闭/重生成二维码都会递增 `AtomicU64` generation 并中止上一条登录 task；旧轮询结果不能覆盖新的登录状态。
 
 不变量：二维码 uuid、code、musickey 和 refresh 凭证不进入日志；窗口销毁或登录浮层关闭不能把旧扫码结果写回当前会话。
 
@@ -135,6 +137,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 - **音频缓存与索引分离**：音频文件留在缓存目录，便于清理和迁移；小型索引放在配置目录，保存可读的曲目元数据、上限和固定状态。启动和进入缓存页时扫描校正，避免索引与文件漂移。
 - **缓存文件生命周期归 `AudioCache`**：`MusicClient` 只对给定 URL 执行下载并写入指定路径，不感知缓存目录、命名规则、索引或 LRU；这样协议层和本地存储层可以独立测试，也让并发下载和原子替换只有一个所有者。
 - **音频获取策略归 `TrackAudioService`**：播放和手动缓存共享“选择音质、命中缓存、下载提交或离线回退”的组合规则，因此由独立服务持有该策略；UI controller 只维护加载状态、generation 和展示文案，避免两处下载流程漂移。
+- **微信登录协议与 UI 状态分离**：二维码文件、轮询间隔和扫码光标属于登录流程，集中由 `WechatLoginService`/`QrLoginAttempt` 持有；会话控制器只负责 task 生命周期、generation 过滤和将领域事件映射为界面状态。
 - **纯状态逻辑离开 GPUI**：队列推进和分页状态机不依赖 GPUI、网络或文件系统，UI 只绑定渲染与事件；控制器按领域拆分后，每个模块只处理自己的后台任务和事件状态转换。
 - **暂不引入 `MusicProvider` trait**：当前只有一个 QQ 音乐来源，先用 `MusicClient` 的领域 impl 保持简单；出现第二数据源或需要完整测试替身时再抽象。
 - **只持久化窗口尺寸，不持久化位置**：显示器和缩放变化后旧坐标可能把窗口放到屏幕外；用当前显示器居中恢复更可靠。保存和恢复必须使用同一套平台窗口边界坐标（`WindowOptions.window_bounds`），避免客户端阴影在每次重开时被重复扣除。

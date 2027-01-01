@@ -7,6 +7,7 @@ use crate::qqmusic::MusicClient;
 use crate::session::SessionStore;
 use crate::session_supervisor::{SessionEvent, SessionSupervisor};
 use crate::track_audio::TrackAudioService;
+use crate::wechat_login::WechatLoginService;
 
 /// Application-wide services that outlive any GPUI window.
 pub struct AppServices {
@@ -14,6 +15,7 @@ pub struct AppServices {
     pub client: MusicClient,
     pub audio_cache: AudioCache,
     pub track_audio: TrackAudioService,
+    pub wechat_login: WechatLoginService,
     pub session_store: SessionStore,
     pub session_supervisor: SessionSupervisor,
     pub session_events: async_channel::Receiver<SessionEvent>,
@@ -41,6 +43,7 @@ impl AppServices {
             )
         });
         let track_audio = TrackAudioService::new(client.clone(), audio_cache.clone());
+        let wechat_login = WechatLoginService::new(client.clone());
         let (session_supervisor, session_events) =
             SessionSupervisor::spawn(&runtime, client.clone(), session_store.clone());
         Self {
@@ -48,6 +51,7 @@ impl AppServices {
             client,
             audio_cache,
             track_audio,
+            wechat_login,
             session_store,
             session_supervisor,
             session_events,
