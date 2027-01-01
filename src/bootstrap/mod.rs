@@ -20,7 +20,7 @@ use crate::app_services::AppServices;
 use crate::gpui::{App, AppContext as _, Entity, QuitMode};
 use crate::playback::{PlaybackPersistence, PlaybackSnapshot, PlaybackStore};
 use crate::single_instance::{
-    LaunchDecision, PrimaryInstance, resolve_launch as resolve_instance_launch,
+    InstanceAccess, PrimaryInstance, connect_or_create as connect_or_create_instance,
 };
 use crate::tray::spawn_tray_service;
 use crate::ui::{QqMusicApp, configure_theme};
@@ -57,9 +57,85 @@ pub fn run() {
 }
 
 fn run_desktop(options: RunOptions) {
-    let Some(application) = DesktopApplication::prepare(options) else {
-        return;
+    let launch_environment = LaunchEnvironment::detect();
+    let startup = loop {
+        match connect_or_create_instance() {
+            Ok(InstanceAccess::Primary(mut primary)) => {
+                let (command_tx, command_rx) = async_channel::unbounded::<AppCommand>();
+                let quitting = Arc::new(AtomicBool::new(false));
+                if let Err(error) = primary.start_listener(command_tx.clone(), quitting.clone()) {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to start single-instance listener; continuing without it"
+                    );
+                    primary.shutdown();
+                    break DesktopStartup {
+                        primary: None,
+                        quitting,
+                        command_tx,
+                        command_rx,
+                    };
+                }
+                tracing::info!(
+                    xdg_activation_token = launch_environment.xdg_activation_token,
+                    desktop_startup_id = launch_environment.desktop_startup_id,
+                    "desktop primary instance ready"
+                );
+                break DesktopStartup {
+                    primary: Some(primary),
+                    quitting,
+                    command_tx,
+                    command_rx,
+                };
+            }
+            Ok(InstanceAccess::Existing(instance)) => match instance.show_window() {
+                Ok(()) => {
+                    tracing::info!(
+                        xdg_activation_token = launch_environment.xdg_activation_token,
+                        desktop_startup_id = launch_environment.desktop_startup_id,
+                        "single-instance activation forwarded to existing instance"
+                    );
+                    return;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    // The instance changed between discovery and control; resolve again.
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to activate existing desktop instance"
+                    );
+                    return;
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::warn!(
+                    error = %error,
+                    "existing instance is still transitioning; skipping duplicate launch"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "single-instance socket unavailable; continuing without it"
+                );
+                let (command_tx, command_rx) = async_channel::unbounded::<AppCommand>();
+                break DesktopStartup {
+                    primary: None,
+                    quitting: Arc::new(AtomicBool::new(false)),
+                    command_tx,
+                    command_rx,
+                };
+            }
+        }
     };
+    let application = DesktopApplication::new(options, startup);
     application.run();
 }
 
@@ -79,60 +155,12 @@ impl LaunchEnvironment {
     }
 }
 
-/// Desktop startup state retained after single-instance launch resolution.
+/// Single-instance ownership and command channels wired into one desktop process.
 struct DesktopStartup {
     primary: Option<PrimaryInstance>,
     quitting: Arc<AtomicBool>,
     command_tx: async_channel::Sender<AppCommand>,
     command_rx: async_channel::Receiver<AppCommand>,
-}
-
-impl DesktopStartup {
-    /// Resolves whether this launch should start the desktop. Returns `None`
-    /// when activation was handled elsewhere or another instance is transitioning.
-    fn resolve() -> Option<Self> {
-        let (command_tx, command_rx) = async_channel::unbounded::<AppCommand>();
-        let quitting = Arc::new(AtomicBool::new(false));
-        let launch_environment = LaunchEnvironment::detect();
-        let primary = match resolve_instance_launch(command_tx.clone(), quitting.clone()) {
-            LaunchDecision::Primary(instance) => {
-                tracing::info!(
-                    xdg_activation_token = launch_environment.xdg_activation_token,
-                    desktop_startup_id = launch_environment.desktop_startup_id,
-                    "desktop primary instance ready"
-                );
-                Some(instance)
-            }
-            LaunchDecision::Forwarded => {
-                tracing::info!(
-                    xdg_activation_token = launch_environment.xdg_activation_token,
-                    desktop_startup_id = launch_environment.desktop_startup_id,
-                    "single-instance activation forwarded to existing instance"
-                );
-                return None;
-            }
-            LaunchDecision::ExistingTransitioning(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "existing instance is still transitioning; skipping duplicate launch"
-                );
-                return None;
-            }
-            LaunchDecision::Uncoordinated(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "single-instance socket unavailable; continuing without it"
-                );
-                None
-            }
-        };
-        Some(Self {
-            primary,
-            quitting,
-            command_tx,
-            command_rx,
-        })
-    }
 }
 
 /// Process-wide services and persisted preferences loaded before GPUI starts.
@@ -171,14 +199,13 @@ struct DesktopApplication {
 }
 
 impl DesktopApplication {
-    fn prepare(options: RunOptions) -> Option<Self> {
-        let startup = DesktopStartup::resolve()?;
-        Some(Self {
+    fn new(options: RunOptions, startup: DesktopStartup) -> Self {
+        Self {
             options,
             startup,
             dependencies: DesktopDependencies::load(),
             quit_started: Arc::new(Mutex::new(None)),
-        })
+        }
     }
 
     fn run(self) {
