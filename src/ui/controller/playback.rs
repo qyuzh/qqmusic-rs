@@ -172,74 +172,13 @@ impl QqMusicApp {
         self.playback.loading_mid = Some(track.mid.clone());
         self.flush_playback_persistence();
         self.error_message = None;
-        let client = self.services.client.clone();
-        let audio_cache = self.services.audio_cache.clone();
+        let track_audio = self.services.track_audio.clone();
         let tx = self.events_tx.clone();
-        let track_for_cache = track.clone();
         self.services.runtime.spawn(async move {
-            let result = async {
-                let preferred_quality = if client.is_logged_in() {
-                    Quality::High
-                } else {
-                    Quality::Standard
-                };
-                let cached_quality = preferred_cached_quality.unwrap_or(preferred_quality);
-                if let Some(cached) = audio_cache
-                    .lookup_exact(&track_for_cache, cached_quality)
-                    .await?
-                {
-                    return Ok::<_, UiError>(ResolvedAudio {
-                        path: cached.path,
-                        preview: cached.preview,
-                        quality: cached.quality,
-                        from_cache: true,
-                    });
-                }
-
-                let stream_result = async {
-                    let stream = client
-                        .stream_url(&track_for_cache, preferred_quality)
-                        .await?;
-                    let download = audio_cache
-                        .prepare_download(&track_for_cache.mid, stream.quality)
-                        .await?;
-                    if let Err(error) = client.download_to(&stream, download.temp_path()).await {
-                        if let Err(cleanup_error) = audio_cache.discard_download(download).await {
-                            tracing::warn!(
-                                error = %cleanup_error,
-                                "failed to discard partial audio download"
-                            );
-                        }
-                        return Err(error.into());
-                    }
-                    let path = download.final_path().to_path_buf();
-                    audio_cache
-                        .commit_download(download, &track_for_cache, stream.preview, false)
-                        .await?;
-                    Ok::<_, UiError>(ResolvedAudio {
-                        path,
-                        preview: stream.preview,
-                        quality: stream.quality,
-                        from_cache: false,
-                    })
-                }
-                .await;
-
-                match stream_result {
-                    Ok(resolved) => Ok(resolved),
-                    Err(network_error) => match audio_cache.lookup_any(&track_for_cache).await {
-                        Ok(Some(cached)) => Ok(ResolvedAudio {
-                            path: cached.path,
-                            preview: cached.preview,
-                            quality: cached.quality,
-                            from_cache: true,
-                        }),
-                        Ok(None) => Err(network_error),
-                        Err(cache_error) => Err(cache_error.into()),
-                    },
-                }
-            }
-            .await;
+            let result = track_audio
+                .resolve_for_playback(&track, preferred_cached_quality)
+                .await
+                .map_err(UiError::from);
             let _ = tx
                 .send(AppEvent::PlayReady {
                     generation,

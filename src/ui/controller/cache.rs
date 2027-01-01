@@ -1,6 +1,8 @@
 use super::*;
 use std::path::PathBuf;
 
+use crate::track_audio::CacheAcquisition;
+
 impl QqMusicApp {
     pub(in crate::ui) fn refresh_audio_cache(&mut self, cx: &mut Context<Self>) {
         if self.cache.loading {
@@ -27,53 +29,32 @@ impl QqMusicApp {
         self.error_message = None;
         self.cache.notice = None;
         let mid = track.mid.clone();
-        let client = self.services.client.clone();
-        let audio_cache = self.services.audio_cache.clone();
+        let track_audio = self.services.track_audio.clone();
         let tx = self.events_tx.clone();
         self.services.runtime.spawn(async move {
-            let result = async {
-                let preferred_quality = if client.is_logged_in() {
-                    Quality::High
-                } else {
-                    Quality::Standard
-                };
-                if let Some(cached) = audio_cache.lookup_exact(&track, preferred_quality).await? {
-                    let snapshot = audio_cache
-                        .set_pinned(&track.mid, cached.quality, true)
-                        .await?;
-                    return Ok::<_, UiError>(CacheUpdate {
+            let result = track_audio
+                .ensure_cached(&track)
+                .await
+                .map(|acquisition| {
+                    let (snapshot, notice) = match acquisition {
+                        CacheAcquisition::AlreadyCached { snapshot } => {
+                            (snapshot, "已固定到本地缓存".into())
+                        }
+                        CacheAcquisition::Downloaded { snapshot, preview } => {
+                            let notice = if preview {
+                                "已缓存试听片段".into()
+                            } else {
+                                format!("已缓存：{}", track.title)
+                            };
+                            (snapshot, notice)
+                        }
+                    };
+                    CacheUpdate {
                         snapshot,
-                        notice: Some("已固定到本地缓存".into()),
-                    });
-                }
-
-                let stream = client.stream_url(&track, preferred_quality).await?;
-                let download = audio_cache
-                    .prepare_download(&track.mid, stream.quality)
-                    .await?;
-                if let Err(error) = client.download_to(&stream, download.temp_path()).await {
-                    if let Err(cleanup_error) = audio_cache.discard_download(download).await {
-                        tracing::warn!(
-                            error = %cleanup_error,
-                            "failed to discard partial audio download"
-                        );
+                        notice: Some(notice),
                     }
-                    return Err(error.into());
-                }
-                let snapshot = audio_cache
-                    .commit_download(download, &track, stream.preview, true)
-                    .await?;
-                let notice = if stream.preview {
-                    "已缓存试听片段".into()
-                } else {
-                    format!("已缓存：{}", track.title)
-                };
-                Ok(CacheUpdate {
-                    snapshot,
-                    notice: Some(notice),
                 })
-            }
-            .await;
+                .map_err(UiError::from);
             let _ = tx
                 .send(AppEvent::CacheDownloadFinished { mid, result })
                 .await;

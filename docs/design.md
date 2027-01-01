@@ -18,7 +18,7 @@
 ## 核心概念与职责
 
 - `bootstrap`：进程边界模块。`mod.rs` 负责入口调度、单实例启动结果解析和 `AppServices` 组装，`cli.rs` 解析启动模式，`diagnostics.rs` 承载冒烟/会话刷新入口，`window.rs` 管理主窗口与尺寸持久化，`lifecycle.rs` 统一处理应用命令、单实例生命周期和退出顺序。
-- `AppServices`：进程级服务容器。持有 Tokio runtime、`MusicClient`、`AudioCache`、`SessionStore`、`SessionSupervisor` 和服务事件接收端；生命周期长于任意主窗口，避免窗口重建时重复创建连接和后台任务。
+- `AppServices`：进程级服务容器。持有 Tokio runtime、`MusicClient`、`AudioCache`、`TrackAudioService`、`SessionStore`、`SessionSupervisor` 和服务事件接收端；生命周期长于任意主窗口，避免窗口重建时重复创建连接和后台任务。
 - `SessionSupervisor`：唯一的后台会话续期服务。定时检查会话、调用 refresh、比较替换当前会话、持久化轮换凭证，并通过 `SessionEvent` 报告 `Ready`、`Refreshed`、`RefreshFailed`。
 - `MusicClient`：QQ 音乐协议边界。封装 HTTP 客户端、Cookie Jar、会话读写、CGI 调用，以及搜索、登录、歌单、音源和歌词等领域方法；不依赖 GPUI。
 - `SessionStore`：会话持久化边界。读写 `session.json`，负责 Unix 私有权限和替换写文件，不负责登录流程或业务状态转换。
@@ -27,6 +27,7 @@
 - `PlaybackMode` / `PlaybackSnapshot` / `PlaybackPersistence`：播放状态恢复边界。顺序播放、随机播放和单曲循环的推进规则在 `playback/mode.rs`；`playback/store.rs` 将模式、音量、完整队列、当前下标、上次播放曲目和播放进度规范化后写入 `playback.json`，后台合并连续写入，旧版只含 `mode` 的文件仍可读取。音频路径和随机历史不持久化。
 - `UserHistory` / `UserHistoryPersistence`：本地使用记录边界。保存去重且有上限的最近播放曲目和搜索历史到 `history.json`，使用后台串行写入；不保存登录凭证或播放队列。
 - `AudioCache`：本地音频缓存边界。管理 `audio/` 音频文件与 `cache.json` 元数据，负责预留唯一临时路径、原子提交/丢弃、完整性检查、LRU 清理、固定保留、离线查找和容量限制；`MusicClient` 只向调用方指定的临时路径下载，不决定最终缓存路径，也不负责播放解码。
+- `TrackAudioService`：音频获取策略边界。组合 `MusicClient` 的远端流解析/下载与 `AudioCache` 的本地选择，统一负责优先精确缓存、下载提交以及播放失败时回退任意缓存的规则；不处理 GPUI 状态、事件 generation 或缓存索引格式。
 - `persistence`：共享的普通 JSON 持久化工具。为窗口尺寸、播放快照、使用记录和缓存索引提供同步/异步原子读写；`SessionStore` 因需要私有权限和独立凭证规则而保留自己的写入实现。
 - `AudioHandle` / `AudioCommand` / `AudioEvent`：音频线程边界。UI 发送播放、暂停、切歌、跳转和音量命令，音频线程解码播放并回传进度、结束、错误和不可用事件。
 - `AppCommand` / `single_instance`：桌面适配边界。托盘和 Unix Socket 都把用户意图归一为 `AppCommand`，不直接依赖窗口或 UI 状态。`connect_or_create` 只在已有实例时返回 `ExistingInstance` 控制句柄，否则创建持有锁和监听线程的 `PrimaryInstance`；调用方通过 `ExistingInstance::show_window` 控制已有实例，或运行新建的主实例。
@@ -39,7 +40,7 @@
 ```text
 bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic ──► transport / parsing
      │             │                    │                 │
-     │             ├──────────────► AudioCache
+     │             ├──────────────► TrackAudioService ──► MusicClient / AudioCache
      │             ├──────────────► session              └──► Tokio runtime
      │             └──────────────► async channels
      ├──► ui ─────► AppServices / playback / audio / lyrics / session
@@ -54,6 +55,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 - `desktop` feature 负责引入 GPUI、托盘和图像/图标相关依赖；关闭它时核心库仍可通过 `cargo check --no-default-features --lib`。
 - `ui/` 不拼装 QQ 音乐 JSON，不拥有 Tokio runtime，也不启动自动续期循环。
 - `tray` 和 `single_instance` 只产生 `AppCommand`；窗口显示确认、播放控制和退出顺序由 bootstrap/lifecycle 消费命令后处理。
+- `ui/controller` 通过 `TrackAudioService` 请求可播放或已缓存音频，不直接编排流地址解析、临时下载、提交和离线回退；`MusicClient` 仍只负责协议，`AudioCache` 仍只负责本地存储生命周期。
 - `transport.rs` 不包含领域模型解析；`parsing/` 不发网络请求；`qqmusic/playback.rs` 不拼装缓存路径；`main.rs` 只调用 `bootstrap::run()`。
 - 新增 QQ 音乐能力优先在 `qqmusic/` 增加领域方法，再由 `ui/events.rs` 增加事件、`ui/controller/` 对应领域模块触发任务，避免把协议逻辑散落到页面渲染代码。
 
@@ -100,7 +102,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 
 1. 用户操作由 `QqMusicApp` 转成命令，网络请求在 `AppServices.runtime` 上执行，结果以 `AppEvent` 返回。
 2. 搜索优先请求桌面搜索接口，限流或空结果时回退到公开 Web 接口；原始响应先在协议层规范化，再变成 `Track`/`SearchResult`。
-3. 播放流程先按偏好音质查询本地缓存；命中精确且完整的缓存时直接交给 `AudioHandle`，不再请求音源 URL。未命中时先由 `AudioCache::prepare_download` 预留唯一 `.part` 路径，再让 `MusicClient::download_to` 写入该临时文件；成功后由 `AudioCache::commit_download` 原子替换最终文件并更新索引，失败时丢弃临时文件，网络或音源失败时再回退到任意可用缓存。进度条拖动和歌词行点击由 UI 钳制到有效时长后发送 `SeekMs`，音频线程通过 `AudioEvent` 回传进度、暂停、结束和错误。拖动期间 UI 保留本地预览位置，避免旧进度事件把滑块拉回。
+3. 播放流程通过 `TrackAudioService::resolve_for_playback` 获取音频：服务先按偏好音质查询本地缓存；命中精确且完整的缓存时直接返回，不再请求音源 URL。未命中时由服务依次调用 `MusicClient::stream_url`、`AudioCache::prepare_download`、`MusicClient::download_to` 和 `AudioCache::commit_download`；下载失败时丢弃临时文件，网络或音源失败时再回退到任意可用缓存。UI 只把返回结果交给 `AudioHandle`。进度条拖动和歌词行点击由 UI 钳制到有效时长后发送 `SeekMs`，音频线程通过 `AudioEvent` 回传进度、暂停、结束和错误。拖动期间 UI 保留本地预览位置，避免旧进度事件把滑块拉回。
 4. 播放模式只影响队列推进：顺序播放到队尾停止，随机播放选择不同曲目并维护上一首历史，单曲循环在 `Ended` 时重播已缓存的当前音频；手动上一首/下一首仍执行切歌。启动时从 `PlaybackSnapshot` 恢复模式、音量、队列、当前项、上次曲目和播放进度，但保持暂停且不持有音频路径；用户首次点击播放时才重新解析缓存或在线音源，并通过 `AudioCommand::PlayFile.start_position_ms` 在音频线程开始播放前完成 seek。
 5. 搜索采用 generation 丢弃过期响应；加载更多时按 MID 去重追加。每日推荐使用内存缓存按自然日复用，刷新时丢弃迟到的旧响应。
 6. 歌手/专辑名点击进入详情页，当前页面整体压入 `nav_history`，返回时恢复上一级状态。专辑页通过 `AlbumSongList` 自动翻页收集全部曲目；歌手页首屏加载 50 首，后续按页追加或一次加载剩余页，使用 generation 丢弃已退出详情页的迟到响应。
@@ -130,6 +132,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 - **封面本地缓存**：GPUI 原生远端图片能力有限且不便控制网络边界，因此由 Rust 下载后渲染本地文件；代价是需要后续增加容量和失效策略。
 - **音频缓存与索引分离**：音频文件留在缓存目录，便于清理和迁移；小型索引放在配置目录，保存可读的曲目元数据、上限和固定状态。启动和进入缓存页时扫描校正，避免索引与文件漂移。
 - **缓存文件生命周期归 `AudioCache`**：`MusicClient` 只对给定 URL 执行下载并写入指定路径，不感知缓存目录、命名规则、索引或 LRU；这样协议层和本地存储层可以独立测试，也让并发下载和原子替换只有一个所有者。
+- **音频获取策略归 `TrackAudioService`**：播放和手动缓存共享“选择音质、命中缓存、下载提交或离线回退”的组合规则，因此由独立服务持有该策略；UI controller 只维护加载状态、generation 和展示文案，避免两处下载流程漂移。
 - **纯状态逻辑离开 GPUI**：队列推进和分页状态机不依赖 GPUI、网络或文件系统，UI 只绑定渲染与事件；控制器按领域拆分后，每个模块只处理自己的后台任务和事件状态转换。
 - **暂不引入 `MusicProvider` trait**：当前只有一个 QQ 音乐来源，先用 `MusicClient` 的领域 impl 保持简单；出现第二数据源或需要完整测试替身时再抽象。
 - **只持久化窗口尺寸，不持久化位置**：显示器和缩放变化后旧坐标可能把窗口放到屏幕外；用当前显示器居中恢复更可靠。保存和恢复必须使用同一套平台窗口边界坐标（`WindowOptions.window_bounds`），避免客户端阴影在每次重开时被重复扣除。

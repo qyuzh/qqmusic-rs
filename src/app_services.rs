@@ -6,12 +6,14 @@ use crate::audio_cache::AudioCache;
 use crate::qqmusic::MusicClient;
 use crate::session::SessionStore;
 use crate::session_supervisor::{SessionEvent, SessionSupervisor};
+use crate::track_audio::TrackAudioService;
 
 /// Application-wide services that outlive any GPUI window.
 pub struct AppServices {
     pub runtime: Arc<Runtime>,
     pub client: MusicClient,
     pub audio_cache: AudioCache,
+    pub track_audio: TrackAudioService,
     pub session_store: SessionStore,
     pub session_supervisor: SessionSupervisor,
     pub session_events: async_channel::Receiver<SessionEvent>,
@@ -38,12 +40,14 @@ impl AppServices {
                 std::env::temp_dir().join("qqmusic-rs-cache.json"),
             )
         });
+        let track_audio = TrackAudioService::new(client.clone(), audio_cache.clone());
         let (session_supervisor, session_events) =
             SessionSupervisor::spawn(&runtime, client.clone(), session_store.clone());
         Self {
             runtime,
             client,
             audio_cache,
+            track_audio,
             session_store,
             session_supervisor,
             session_events,

@@ -14,6 +14,7 @@ use crate::qqmusic::{
     Album, AlbumDetail, Artist, QrPoll, Quality, SingerDetail, Track, TrackPage, album_cover_url,
 };
 use crate::session::AccountProfile;
+use crate::track_audio::ResolvedAudio;
 use crate::user_history::UserHistoryPersistence;
 
 mod components;

@@ -16,6 +16,7 @@ pub mod playback;
 pub mod qqmusic;
 pub mod session;
 pub mod session_supervisor;
+pub mod track_audio;
 
 #[cfg(feature = "desktop")]
 pub mod app_command;

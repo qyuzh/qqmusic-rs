@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use crate::audio::AudioEvent;
 use crate::audio_cache::{AudioCacheError, AudioCacheSnapshot};
 use crate::qqmusic::{
-    AlbumDetail, Lyrics, PlaylistSummary, QqMusicError, Quality, SearchResult, SingerDetail, Track,
+    AlbumDetail, Lyrics, PlaylistSummary, QqMusicError, SearchResult, SingerDetail, Track,
     TrackPage,
 };
 use crate::session::{AccountProfile, Session};
 use crate::session_supervisor::SessionEvent;
+use crate::track_audio::{ResolvedAudio, TrackAudioError};
 
 #[derive(Debug, Clone)]
 pub(super) struct UiError {
@@ -48,6 +49,15 @@ impl From<AudioCacheError> for UiError {
     }
 }
 
+impl From<TrackAudioError> for UiError {
+    fn from(error: TrackAudioError) -> Self {
+        match error {
+            TrackAudioError::QqMusic(error) => error.into(),
+            TrackAudioError::Cache(error) => error.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RightPanelTab {
     Lyrics,
@@ -80,14 +90,6 @@ pub(super) enum QrSignal {
     Expired,
     Cancelled,
     Failed(UiError),
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ResolvedAudio {
-    pub(super) path: PathBuf,
-    pub(super) preview: bool,
-    pub(super) quality: Quality,
-    pub(super) from_cache: bool,
 }
 
 #[derive(Debug, Clone)]
