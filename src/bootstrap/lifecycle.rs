@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::app_command::AppCommand;
 use crate::gpui::{App, Entity};
 use crate::single_instance::PrimaryInstance;
-use crate::ui::QqMusicApp;
+use crate::ui::{QqMusicApp, UiRuntime};
 
 use super::window::WindowManager;
 
@@ -18,6 +18,7 @@ pub(super) struct Lifecycle {
     primary: RefCell<Option<PrimaryInstance>>,
     window_manager: Rc<WindowManager>,
     quit_started: Arc<Mutex<Option<Instant>>>,
+    _ui_runtime: UiRuntime,
 }
 
 impl Lifecycle {
@@ -26,12 +27,14 @@ impl Lifecycle {
         primary: Option<PrimaryInstance>,
         window_manager: Rc<WindowManager>,
         quit_started: Arc<Mutex<Option<Instant>>>,
+        ui_runtime: UiRuntime,
     ) -> Self {
         Self {
             quitting,
             primary: RefCell::new(primary),
             window_manager,
             quit_started,
+            _ui_runtime: ui_runtime,
         }
     }
 

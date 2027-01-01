@@ -4,10 +4,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::gpui::prelude::*;
-use crate::gpui::{Context, IntoElement, Render, Task, Window, div, px};
+use crate::gpui::{Context, IntoElement, Render, Window, div, px};
 
 use crate::app_services::AppServices;
-use crate::audio::{AudioCommand, AudioEvent, spawn_audio_service};
+use crate::audio::{AudioCommand, AudioEvent};
 use crate::lyrics::parse_lrc;
 use crate::playback::PlaybackPersistence;
 use crate::qqmusic::{
@@ -24,12 +24,14 @@ mod login;
 mod pages;
 mod panel;
 mod player;
+mod runtime;
 mod sidebar;
 mod state;
 mod theme;
 mod titlebar;
 
 use events::*;
+pub(crate) use runtime::UiRuntime;
 use state::{
     AlbumViewState, ArtistViewState, CacheUiState, LibraryState, LyricsUiState, NavigationState,
     PagedState, PlaybackUiState, PlaylistViewState, RequestState, Route, SearchState,
@@ -56,8 +58,6 @@ pub(crate) struct QqMusicApp {
     playback_persistence: Arc<PlaybackPersistence>,
     user_history_persistence: Arc<UserHistoryPersistence>,
     error_message: Option<String>,
-    _event_task: Task<()>,
-    _audio_forward_task: Task<()>,
 }
 
 impl Render for QqMusicApp {

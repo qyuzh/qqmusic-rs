@@ -56,7 +56,6 @@ impl QqMusicApp {
             AppEvent::SessionRefreshFailed { error } => {
                 self.handle_session_refresh_failed(error, cx)
             }
-            AppEvent::Audio(event) => self.handle_audio_event(event, cx),
         }
         cx.notify();
     }

@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use crate::audio::AudioEvent;
 use crate::audio_cache::{AudioCacheError, AudioCacheSnapshot};
 use crate::qqmusic::{
     AlbumDetail, Lyrics, PlaylistSummary, QqMusicError, SearchResult, SingerDetail, Track,
@@ -174,7 +173,6 @@ pub(super) enum AppEvent {
     SessionRefreshFailed {
         error: UiError,
     },
-    Audio(AudioEvent),
 }
 
 impl From<SessionEvent> for AppEvent {

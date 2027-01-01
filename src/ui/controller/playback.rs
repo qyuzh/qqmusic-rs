@@ -368,7 +368,7 @@ impl QqMusicApp {
         }
     }
 
-    pub(super) fn handle_audio_event(&mut self, event: AudioEvent, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn handle_audio_event(&mut self, event: AudioEvent, cx: &mut Context<Self>) {
         match event {
             AudioEvent::Started { duration_ms } => {
                 self.playback.is_playing = true;

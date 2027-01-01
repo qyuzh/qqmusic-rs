@@ -28,11 +28,12 @@ mod session;
 use session::account_profile_from_session;
 
 impl QqMusicApp {
-    pub(crate) fn new(
+    pub(in crate::ui) fn new(
         services: Arc<AppServices>,
         playback_persistence: Arc<PlaybackPersistence>,
         user_history_persistence: Arc<UserHistoryPersistence>,
-        cx: &mut Context<Self>,
+        events_tx: async_channel::Sender<AppEvent>,
+        audio: crate::audio::AudioHandle,
     ) -> Self {
         let history = user_history_persistence.current();
         let account = services
@@ -41,63 +42,12 @@ impl QqMusicApp {
             .as_ref()
             .map(account_profile_from_session);
 
-        let (events_tx, events_rx) = async_channel::unbounded::<AppEvent>();
-        let (audio_tx, audio_rx) = async_channel::unbounded::<AudioEvent>();
-        let audio = spawn_audio_service(audio_tx);
-
-        let forward_tx = events_tx.clone();
-        let audio_forward_task = cx.spawn(async move |_, _| {
-            while let Ok(event) = audio_rx.recv().await {
-                if forward_tx.send(AppEvent::Audio(event)).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let session_events = services.session_events.clone();
-        let session_forward_tx = events_tx.clone();
-        services.runtime.spawn(async move {
-            while let Ok(event) = session_events.recv().await {
-                if session_forward_tx
-                    .send(AppEvent::from(event))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        let event_task = cx.spawn(async move |this, cx| {
-            while let Ok(event) = events_rx.recv().await {
-                let result = this.update(cx, |app, cx| app.handle_event(event, cx));
-                if result.is_err() {
-                    break;
-                }
-            }
-        });
-
-        {
-            let audio_cache = services.audio_cache.clone();
-            let tx = events_tx.clone();
-            services.runtime.spawn(async move {
-                let result = audio_cache.refresh().await.map_err(UiError::from);
-                let _ = tx
-                    .send(AppEvent::CacheLoaded {
-                        generation: 0,
-                        result,
-                    })
-                    .await;
-            });
-        }
-
         let search_state = SearchState {
             history: history.search_history,
             ..SearchState::default()
         };
         let mut playback_state = PlaybackUiState::new(playback_persistence.current());
         playback_state.recent_tracks = history.recent_tracks;
-        audio.send(AudioCommand::SetVolume(playback_state.volume));
 
         Self {
             services,
@@ -128,8 +78,6 @@ impl QqMusicApp {
             playback_persistence,
             user_history_persistence,
             error_message: None,
-            _event_task: event_task,
-            _audio_forward_task: audio_forward_task,
         }
     }
     pub(crate) fn bind_window(

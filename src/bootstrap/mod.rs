@@ -17,13 +17,13 @@ use std::time::Instant;
 
 use crate::app_command::AppCommand;
 use crate::app_services::AppServices;
-use crate::gpui::{App, AppContext as _, Entity, QuitMode};
+use crate::gpui::{App, Entity, QuitMode};
 use crate::playback::{PlaybackPersistence, PlaybackSnapshot, PlaybackStore};
 use crate::single_instance::{
     InstanceAccess, PrimaryInstance, connect_or_create as connect_or_create_instance,
 };
 use crate::tray::spawn_tray_service;
-use crate::ui::{QqMusicApp, configure_theme};
+use crate::ui::{QqMusicApp, UiRuntime, configure_theme};
 use crate::user_history::{UserHistory, UserHistoryPersistence, UserHistoryStore};
 use crate::window_layout::{WindowLayout, WindowLayoutStore};
 
@@ -243,14 +243,12 @@ impl DesktopApplication {
             command_rx,
         } = startup;
         let runtime = dependencies.services.runtime.clone();
-        let app = cx.new(|cx| {
-            QqMusicApp::new(
-                dependencies.services,
-                dependencies.playback_persistence,
-                dependencies.user_history_persistence,
-                cx,
-            )
-        });
+        let (app, ui_runtime) = UiRuntime::start(
+            dependencies.services,
+            dependencies.playback_persistence,
+            dependencies.user_history_persistence,
+            cx,
+        );
         let window_manager = Rc::new(WindowManager::new(
             dependencies.initial_window_layout,
             dependencies.window_icon,
@@ -262,6 +260,7 @@ impl DesktopApplication {
             primary,
             window_manager.clone(),
             quit_started,
+            ui_runtime,
         ));
 
         lifecycle.observe_window_closed(app.clone(), cx);

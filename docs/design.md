@@ -22,7 +22,8 @@
 - `SessionSupervisor`：唯一的后台会话续期服务。定时检查会话、调用 refresh、比较替换当前会话、持久化轮换凭证，并通过 `SessionEvent` 报告 `Ready`、`Refreshed`、`RefreshFailed`。
 - `MusicClient`：QQ 音乐协议边界。封装 HTTP 客户端、Cookie Jar、会话读写、CGI 调用，以及搜索、登录、歌单、音源和歌词等领域方法；不依赖 GPUI。
 - `SessionStore`：会话持久化边界。读写 `session.json`，负责 Unix 私有权限和替换写文件，不负责登录流程或业务状态转换。
-- `QqMusicApp`：GPUI 应用实体。持有 `window`、`navigation`、`search`、`library`、`album_views`、`artist_views`、`playback`、`cache`、`lyrics`、`session` 等根状态容器以及窗口绑定控件；通过 `AppServices` 启动后台任务，通过 `AppEvent`/`AudioEvent` 更新自己，不拥有 runtime 或续期循环。
+- `QqMusicApp`：GPUI 应用实体。持有 `window`、`navigation`、`search`、`library`、`album_views`、`artist_views`、`playback`、`cache`、`lyrics`、`session` 等根状态容器以及窗口绑定控件；构造时只恢复初始 UI 状态，通过 `AppServices` 响应用户操作，通过 `AppEvent`/`AudioEvent` 更新自己，不负责启动音频线程、事件桥或初始缓存刷新。
+- `UiRuntime`：UI 运行时装配边界。由 bootstrap 在应用启动时创建，负责建立 `AppEvent`/`AudioEvent` 通道、启动音频线程、把会话事件并入 `AppEvent`、启动同时消费两类事件的单一 GPUI 事件泵、初始化音量并触发首次缓存刷新；返回的 GPUI task 句柄由 `Lifecycle` 持有，直到退出命令结束命令循环。
 - `PlaybackQueue`：播放队列纯状态机。负责当前下标、随机历史、手动上一首/下一首、自动推进、拖拽重排、下一首播放、移除和清空，不接触 GPUI、网络或磁盘。
 - `PlaybackMode` / `PlaybackSnapshot` / `PlaybackPersistence`：播放状态恢复边界。顺序播放、随机播放和单曲循环的推进规则在 `playback/mode.rs`；`playback/store.rs` 将模式、音量、完整队列、当前下标、上次播放曲目和播放进度规范化后写入 `playback.json`，后台合并连续写入，旧版只含 `mode` 的文件仍可读取。音频路径和随机历史不持久化。
 - `UserHistory` / `UserHistoryPersistence`：本地使用记录边界。保存去重且有上限的最近播放曲目和搜索历史到 `history.json`，使用后台串行写入；不保存登录凭证或播放队列。
@@ -66,7 +67,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 1. `bootstrap::run()` 先初始化日志，再由 `bootstrap/cli.rs` 将参数解析为正常启动、冒烟测试或会话刷新三种模式。
 2. `bootstrap::run_desktop` 直接编排启动分支并调用 `connect_or_create`：已有存活实例时取得 `ExistingInstance`，再调用 `show_window` 发送 Socket 命令并等待主窗口显示和激活确认后退出；没有实例时取得 `PrimaryInstance`，清理崩溃遗留的 Socket 并绑定 `instance.sock`。只有取得主实例或进入无协调降级时，才创建 `AppCommand` 通道和 quitting 状态并启动监听线程，再由 `DesktopApplication::new` 组装运行依赖。若旧实例正在启动或退出，解析过程会短暂重试；超时则退出以避免重复启动，其他协调错误由 bootstrap 记录警告后允许无单实例保护继续运行。
 3. 退出时先标记 shutting down、停止监听并移除 Socket，然后才释放文件锁，因此新实例能立即接管，旧实例之后的析构也不会再修改已属于新实例的路径。为避免 GNOME 的 systemd scope 在转发进程过快退出时误报启动失败，收到激活确认后转发进程会保留一个短暂退出宽限。
-4. 主进程创建一次 `AppServices`，然后在 GPUI 应用中创建长期持有的 `QqMusicApp` 实体和 `WindowManager`/`Lifecycle`。
+4. 主进程创建一次 `AppServices`，再调用 `UiRuntime::start` 创建纯状态 `QqMusicApp` 实体并显式装配音频/事件运行时；`UiRuntime` 的 task 句柄交给 `WindowManager`/`Lifecycle` 所在的进程生命周期持有。
 5. 启动托盘服务；托盘与主实例监听器共享同一个 `AppCommand` 通道，由 bootstrap 的命令循环交给 `Lifecycle`。未指定 `--hidden` 时由 `WindowManager` 打开并激活主窗口，`--hidden` 时仅驻留托盘。
 
 不变量：同一用户会话最多只有一个应用实例；主实例资格由文件锁保证，旧实例退出不得删除新实例的 Socket；只有主窗口完成显示/激活确认后转发进程才返回成功；窗口、托盘和后台服务共享同一个 `AppServices`，而不是每个窗口各自创建一套 runtime/client。
@@ -126,6 +127,7 @@ bootstrap ──► AppServices ──► SessionSupervisor ──► qqmusic �
 - **进程内后台服务，而不是独立 daemon**：复用已常驻的托盘进程、音频线程和会话状态，减少 IPC 与安装复杂度；代价是只有托盘/进程存活时后台续期才运行。
 - **已有实例控制与主实例服务分离**：`single_instance` 用 `ExistingInstance` 封装对已有进程的控制，用 `PrimaryInstance` 封装当前进程持有的锁和监听线程；托盘和单实例监听器只通过 `AppCommand` 接入 bootstrap，避免适配层了解 UI 确认和窗口创建细节。
 - **`AppServices` 跨窗口存活**：避免窗口重建导致 HTTP 客户端、runtime 和会话监督器重建；代价是 bootstrap 必须明确管理服务生命周期。
+- **UI 状态构造与运行时启动分离**：`QqMusicApp::new` 只恢复状态，`UiRuntime::start` 显式启动音频线程、事件泵和首次缓存刷新；事件泵直接汇聚 `AppEvent` 与 `AudioEvent`，避免为同一 UI 线程再增加转发任务和中间队列。调用点能直接看出应用启动时发生了哪些后台副作用，测试也无需仅为构造状态而启动线程。
 - **单实例采用文件锁 + Socket 握手**：文件锁由内核在崩溃时自动释放，负责确定唯一的 Socket 所有者；Socket 只负责传递唤醒/退出命令和等待窗口激活确认。这样可以把“旧实例清理 Socket”和“新实例接管 Socket”串行化，避免退出后立即启动时出现误删 Socket 或转发进程过早退出。
 - **显式会话监督器 + 比较替换**：把 refresh 的定时、退避和持久化集中在一个所有者，避免 UI 和后台同时刷新；代价是增加命令/事件通道，需要用测试覆盖时序。
 - **本地文件会话存储（当前阶段）**：原型阶段使用 0600 权限的 JSON 文件，便于排查和跨平台；后续应迁移到系统钥匙串并收紧密码学边界。
