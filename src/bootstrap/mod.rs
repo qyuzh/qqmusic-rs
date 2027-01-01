@@ -243,6 +243,7 @@ impl DesktopApplication {
             command_rx,
         } = startup;
         let runtime = dependencies.services.runtime.clone();
+        let session_supervisor = dependencies.services.session_supervisor.clone();
         let (app, ui_runtime) = UiRuntime::start(
             dependencies.services,
             dependencies.playback_persistence,
@@ -261,6 +262,7 @@ impl DesktopApplication {
             window_manager.clone(),
             quit_started,
             ui_runtime,
+            session_supervisor,
         ));
 
         lifecycle.observe_window_closed(app.clone(), cx);

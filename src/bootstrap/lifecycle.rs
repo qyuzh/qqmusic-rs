@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::app_command::AppCommand;
 use crate::gpui::{App, Entity};
+use crate::session_supervisor::SessionSupervisor;
 use crate::single_instance::PrimaryInstance;
 use crate::ui::{QqMusicApp, UiRuntime};
 
@@ -18,7 +19,8 @@ pub(super) struct Lifecycle {
     primary: RefCell<Option<PrimaryInstance>>,
     window_manager: Rc<WindowManager>,
     quit_started: Arc<Mutex<Option<Instant>>>,
-    _ui_runtime: UiRuntime,
+    ui_runtime: RefCell<Option<UiRuntime>>,
+    session_supervisor: SessionSupervisor,
 }
 
 impl Lifecycle {
@@ -28,13 +30,15 @@ impl Lifecycle {
         window_manager: Rc<WindowManager>,
         quit_started: Arc<Mutex<Option<Instant>>>,
         ui_runtime: UiRuntime,
+        session_supervisor: SessionSupervisor,
     ) -> Self {
         Self {
             quitting,
             primary: RefCell::new(primary),
             window_manager,
             quit_started,
-            _ui_runtime: ui_runtime,
+            ui_runtime: RefCell::new(Some(ui_runtime)),
+            session_supervisor,
         }
     }
 
@@ -84,10 +88,18 @@ impl Lifecycle {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "window layout queued for persistence"
         );
-        app.update(cx, |app, _cx| app.prepare_for_quit());
+        app.update(cx, |app, _cx| app.flush_state());
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "audio and session services prepared for quit"
+            "application state flushed for quit"
+        );
+        if let Some(mut runtime) = self.ui_runtime.borrow_mut().take() {
+            runtime.shutdown();
+        }
+        self.session_supervisor.stop();
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "UI runtime and session supervisor stopped"
         );
         cx.quit();
         tracing::info!(

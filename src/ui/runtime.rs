@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::app_services::AppServices;
-use crate::audio::{AudioCommand, AudioEvent, spawn_audio_service};
+use crate::audio::{AudioCommand, AudioEvent, AudioHandle, spawn_audio_service};
 use crate::gpui::{App, AppContext as _, Entity, Task};
 use crate::playback::PlaybackPersistence;
 use crate::user_history::UserHistoryPersistence;
@@ -10,9 +10,10 @@ use futures_util::select;
 
 use super::{AppEvent, QqMusicApp, UiError};
 
-/// Owns the GPUI tasks that connect the application entity to background events.
+/// Owns the audio handle and GPUI event task that connect the app to background work.
 pub(crate) struct UiRuntime {
-    _event_task: Task<()>,
+    audio: AudioHandle,
+    event_task: Option<Task<()>>,
 }
 
 impl UiRuntime {
@@ -108,8 +109,15 @@ impl UiRuntime {
         (
             app,
             Self {
-                _event_task: event_task,
+                audio,
+                event_task: Some(event_task),
             },
         )
+    }
+
+    /// Stops audio playback and cancels the foreground event pump.
+    pub(crate) fn shutdown(&mut self) {
+        self.audio.send(AudioCommand::Stop);
+        self.event_task.take();
     }
 }

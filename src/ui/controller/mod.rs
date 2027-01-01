@@ -194,12 +194,10 @@ impl QqMusicApp {
         cx.notify();
     }
 
-    pub(crate) fn prepare_for_quit(&self) {
+    pub(crate) fn flush_state(&self) {
         self.flush_playback_persistence();
         self.user_history_persistence
             .save_latest(&self.services.runtime);
-        self.audio.send(AudioCommand::Stop);
-        self.services.session_supervisor.stop();
     }
 }
 
